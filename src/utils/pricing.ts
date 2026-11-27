@@ -1,0 +1,3 @@
+export interface CouponLike{type:'percent'|'flat';value:number;minAmount:number;maxDiscount?:number}
+export function applyCoupon(subtotal:number,c?:CouponLike|null){ if(!c) return {discount:0,total:subtotal,valid:true as const}; if(subtotal<c.minAmount) return {discount:0,total:subtotal,valid:false as const,reason:'Minimum booking amount not reached'}; let d=c.type==='percent'? Math.floor(subtotal*c.value/100): c.value; if(c.maxDiscount) d=Math.min(d,c.maxDiscount); d=Math.min(d,subtotal); return {discount:d,total:subtotal-d,valid:true as const}; }
+export function priceFor(hours:number,perHour:number,taxRate=0){ const subtotal=Math.round(hours*perHour); const tax=Math.round(subtotal*taxRate); return {subtotal,tax,total:subtotal+tax}; }

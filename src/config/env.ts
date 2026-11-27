@@ -1,0 +1,2 @@
+import dotenv from 'dotenv'; dotenv.config();
+export const env={port:+(process.env.PORT||4000),mongo:process.env.MONGO_URI||'mongodb://127.0.0.1:27017/ps_parlor',jwt:process.env.JWT_SECRET||'dev_secret_change',refresh:process.env.JWT_REFRESH_SECRET||'dev_refresh_change',holdMinutes:+(process.env.HOLD_MINUTES||10),razorpayId:process.env.RAZORPAY_KEY_ID||'',razorpaySecret:process.env.RAZORPAY_KEY_SECRET||'',razorpayWebhook:process.env.RAZORPAY_WEBHOOK_SECRET||'',mapsKey:process.env.GOOGLE_MAPS_API_KEY||'',smsKey:process.env.SMS_PROVIDER_KEY||''};

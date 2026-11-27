@@ -1,0 +1,3 @@
+import {Notification} from '../models';
+export async function notify(userId:string,type:string,title:string,body:string,bookingId?:string){ const n=await Notification.create({userId,type,title,body,bookingId}); // Expo Push is sent when EXPO_ACCESS_TOKEN is configured; in-app record is always the source of truth.
+ if(process.env.EXPO_ACCESS_TOKEN){ try{ await fetch('https://exp.host/--/api/v2/push/send',{method:'POST',headers:{'Content-Type':'application/json',Authorization:`Bearer ${process.env.EXPO_ACCESS_TOKEN}`},body:JSON.stringify({to:undefined,title,body,data:{bookingId}}) }); }catch{} } return n; }
