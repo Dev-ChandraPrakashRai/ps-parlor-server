@@ -1,4 +1,4 @@
 node_modules/
-dist/
+# dist is committed for no-build hosts (Glitch)
 .env
 *.log
