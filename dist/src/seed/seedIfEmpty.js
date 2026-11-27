@@ -1,10 +1,21 @@
 "use strict";
+var __importDefault = (this && this.__importDefault) || function (mod) {
+    return (mod && mod.__esModule) ? mod : { "default": mod };
+};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.seedIfEmpty = seedIfEmpty;
+const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const models_1 = require("../models");
 // Idempotent first-boot seed: fills an empty database with the launch data.
 // Runs on server start so a fresh deploy (e.g. Render) is usable immediately.
 async function seedIfEmpty() {
+    // Rough demo login for exploring the customer app (owner's instruction).
+    // Login with phone 9999999999 or email demo@psparlor.in, password Demo@123.
+    const demoPhone = '9999999999';
+    if (!(await models_1.User.findOne({ phone: demoPhone }))) {
+        await models_1.User.create({ name: 'Demo User', phone: demoPhone, email: 'demo@psparlor.in', passwordHash: await bcryptjs_1.default.hash('Demo@123', 12), role: 'customer' });
+        console.log('Demo user created (demo@psparlor.in / Demo@123)');
+    }
     const existing = await models_1.Parlor.countDocuments();
     if (existing > 0)
         return;

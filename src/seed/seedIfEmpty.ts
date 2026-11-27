@@ -1,7 +1,15 @@
-import {Parlor,ConsoleType,GamingStation,Game,Coupon} from '../models';
+import bcrypt from 'bcryptjs';
+import {Parlor,ConsoleType,GamingStation,Game,Coupon,User} from '../models';
 // Idempotent first-boot seed: fills an empty database with the launch data.
 // Runs on server start so a fresh deploy (e.g. Render) is usable immediately.
 export async function seedIfEmpty(){
+  // Rough demo login for exploring the customer app (owner's instruction).
+  // Login with phone 9999999999 or email demo@psparlor.in, password Demo@123.
+  const demoPhone='9999999999';
+  if(!(await User.findOne({phone:demoPhone}))){
+    await User.create({name:'Demo User',phone:demoPhone,email:'demo@psparlor.in',passwordHash:await bcrypt.hash('Demo@123',12),role:'customer'});
+    console.log('Demo user created (demo@psparlor.in / Demo@123)');
+  }
   const existing=await Parlor.countDocuments();
   if(existing>0) return;
   console.log('Empty database — seeding launch data…');
