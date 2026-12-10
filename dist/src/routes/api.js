@@ -234,39 +234,37 @@ exports.api.get('/availability', auth_1.requireAuth, async (req, res, next) => {
 catch (e) {
     next(e);
 } });
+// One batched computation for any number of start times (see
+// stationsAvailability): the booking page used to fire one request per
+// start hour, each costing hundreds of sequential DB queries.
+async function availabilityQuery(q) {
+    const ref = q.experienceSlug || q.experienceId;
+    let exp = null;
+    if (ref) {
+        exp = await models_1.GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(String(ref)) ? { _id: ref } : { slug: ref });
+        if (!exp)
+            throw Object.assign(new Error('EXPERIENCE_NOT_FOUND'), { status: 404 });
+    }
+    return { parlorId: q.parlorId, date: q.date, exp, players: Math.max(1, Math.floor(+q.playerCount || 1)),
+        wantedGames: q.gameIds ? String(q.gameIds).split(',').filter(Boolean) : [] };
+}
 exports.api.get('/availability/stations', auth_1.requireAuth, async (req, res, next) => {
     try {
-        const { parlorId, date, start, end, experienceId, experienceSlug, playerCount, gameIds } = req.query;
-        let exp = null;
-        const ref = experienceSlug || experienceId;
-        if (ref) {
-            exp = await models_1.GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(String(ref)) ? { _id: ref } : { slug: ref });
-            if (!exp)
-                return res.status(404).json({ error: 'EXPERIENCE_NOT_FOUND' });
-        }
-        const players = Math.max(1, Math.floor(+playerCount || 1));
-        const wantedGames = gameIds ? String(gameIds).split(',').filter(Boolean) : [];
-        const sts = await models_1.GamingStation.find({ parlorId, status: 'active' }).populate('consoleTypeId');
-        const out = [];
-        for (const s of sts) {
-            let compatible = true;
-            if (exp) {
-                const ids = (exp.compatibleStationIds || []).map(String);
-                if (ids.length && !ids.includes(String(s._id)))
-                    compatible = false;
-                if (players > Math.min(exp.maxPlayers || 4, s.capacity || 4))
-                    compatible = false;
-                if (wantedGames.length && (exp.compatibleGameIds || []).length) {
-                    const okIds = new Set((exp.compatibleGameIds || []).map(String));
-                    if (wantedGames.some(id => !okIds.has(id)))
-                        compatible = false;
-                }
-            }
-            const slots = await (0, availability_service_1.slotsFor)(parlorId, String(s._id), date);
-            const free = slots.filter(x => x.startMin >= (0, time_1.toMinutes)(String(start)) && x.endMin <= (0, time_1.toMinutes)(String(end))).every(x => x.available);
-            out.push({ station: s, available: compatible && free && !s.maintenance, compatible });
-        }
-        ok(res, out);
+        const { start, end } = req.query;
+        const byStart = await (0, availability_service_1.stationsAvailability)({ ...await availabilityQuery(req.query),
+            ranges: [{ start: String(start), startMin: (0, time_1.toMinutes)(String(start)), endMin: (0, time_1.toMinutes)(String(end)) }] });
+        ok(res, byStart[String(start)] || []);
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.api.get('/availability/day', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const { starts, duration } = req.query;
+        const durMin = Math.max(1, Math.round((+duration || 1) * 60));
+        const ranges = String(starts || '').split(',').filter(Boolean).map((start) => ({ start, startMin: (0, time_1.toMinutes)(start), endMin: (0, time_1.toMinutes)(start) + durMin }));
+        ok(res, await (0, availability_service_1.stationsAvailability)({ ...await availabilityQuery(req.query), ranges }));
     }
     catch (e) {
         next(e);

@@ -2,7 +2,10 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.withLock = withLock;
 exports.isFree = isFree;
+exports.intervalFree = intervalFree;
+exports.busyByStation = busyByStation;
 exports.slotsFor = slotsFor;
+exports.stationsAvailability = stationsAvailability;
 exports.resolveExperience = resolveExperience;
 exports.validateExperienceForStation = validateExperienceForStation;
 exports.createHold = createHold;
@@ -19,18 +22,73 @@ async function isFree(stationId, date, sMin, eMin, ignoreBookingId) {
     const holds = await models_1.BookingHold.find({ stationId, date, status: 'active' });
     return !holds.some((h) => !(0, time_1.holdExpired)(h.expiresAt) && (0, time_1.overlaps)(sMin, eMin, h.startMin, h.endMin));
 }
+function intervalFree(busy, sMin, eMin) {
+    return !busy.some(b => (0, time_1.overlaps)(sMin, eMin, b.startMin, b.endMin));
+}
+// All busy intervals for many stations on one date in TWO queries total.
+// The old path ran 2 sequential queries per slot per station (and the user
+// app called it once per start hour), i.e. thousands of Atlas round-trips
+// per booking-page load — the ~22s station loading seen live 2026-12-10.
+async function busyByStation(stationIds, date) {
+    const out = new Map(stationIds.map(id => [String(id), []]));
+    if (!stationIds.length)
+        return out;
+    const [bookings, holds] = await Promise.all([
+        models_1.Booking.find({ stationId: { $in: stationIds }, date, status: { $in: ['confirmed', 'checked_in', 'pending'] } }).select('stationId startMin endMin').lean(),
+        models_1.BookingHold.find({ stationId: { $in: stationIds }, date, status: 'active', expiresAt: { $gt: new Date() } }).select('stationId startMin endMin').lean(),
+    ]);
+    for (const b of [...bookings, ...holds])
+        out.get(String(b.stationId))?.push({ startMin: b.startMin, endMin: b.endMin });
+    return out;
+}
 async function slotsFor(parlorId, stationId, date) {
-    const parlor = await models_1.Parlor.findById(parlorId);
+    const [parlor, busyMap] = await Promise.all([models_1.Parlor.findById(parlorId), busyByStation([stationId], date)]);
     if (!parlor)
         throw Object.assign(new Error('Parlor not found'), { status: 404 });
-    const slots = (0, time_1.generateSlots)(parlor.openTime, parlor.closeTime, parlor.slotMinutes);
-    const out = [];
-    for (const s of slots) {
-        const past = (0, time_1.isPastSlot)(date, s.start);
-        const free = past ? false : await isFree(stationId, date, s.startMin, s.endMin);
-        out.push({ ...s, available: !past && free, past });
+    const busy = busyMap.get(String(stationId)) || [];
+    return (0, time_1.generateSlots)(parlor.openTime, parlor.closeTime, parlor.slotMinutes)
+        .map(s => { const past = (0, time_1.isPastSlot)(date, s.start); return { ...s, available: !past && intervalFree(busy, s.startMin, s.endMin), past }; });
+}
+// Availability rows for every station across several start times, computed
+// from one batched busy-interval fetch. Same row shape and same semantics
+// as the old per-range /availability/stations loop: a range is free when
+// every generated slot inside it is neither past nor busy.
+async function stationsAvailability(opts) {
+    const { parlorId, date, ranges, exp } = opts;
+    const players = opts.players || 1;
+    const wantedGames = opts.wantedGames || [];
+    const [parlor, sts] = await Promise.all([
+        models_1.Parlor.findById(parlorId),
+        models_1.GamingStation.find({ parlorId, status: 'active' }).populate('consoleTypeId'),
+    ]);
+    if (!parlor)
+        throw Object.assign(new Error('Parlor not found'), { status: 404 });
+    const busyMap = await busyByStation(sts.map((s) => String(s._id)), date);
+    const daySlots = (0, time_1.generateSlots)(parlor.openTime, parlor.closeTime, parlor.slotMinutes)
+        .map(s => ({ ...s, past: (0, time_1.isPastSlot)(date, s.start) }));
+    const byStart = {};
+    for (const r of ranges) {
+        const inRange = daySlots.filter(x => x.startMin >= r.startMin && x.endMin <= r.endMin);
+        byStart[r.start] = sts.map((s) => {
+            let compatible = true;
+            if (exp) {
+                const ids = (exp.compatibleStationIds || []).map(String);
+                if (ids.length && !ids.includes(String(s._id)))
+                    compatible = false;
+                if (players > Math.min(exp.maxPlayers || 4, s.capacity || 4))
+                    compatible = false;
+                if (wantedGames.length && (exp.compatibleGameIds || []).length) {
+                    const okIds = new Set((exp.compatibleGameIds || []).map(String));
+                    if (wantedGames.some(id => !okIds.has(id)))
+                        compatible = false;
+                }
+            }
+            const busy = busyMap.get(String(s._id)) || [];
+            const free = inRange.every(x => !x.past && intervalFree(busy, x.startMin, x.endMin));
+            return { station: s, available: compatible && free && !s.maintenance, compatible };
+        });
     }
-    return out;
+    return byStart;
 }
 async function resolveExperience(ref) {
     if (!ref)

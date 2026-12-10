@@ -1,7 +1,7 @@
 import {Router} from 'express'; import bcrypt from 'bcryptjs'; import crypto from 'crypto'; import Razorpay from 'razorpay'; import QRCode from 'qrcode'; import {z} from 'zod';
 import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,Coupon,Notification,Otp,GamingExperience} from '../models';
 import {requireAuth,Authed} from '../middleware/auth'; import {accessToken,refreshToken,verifyRefresh} from '../utils/tokens'; import {env} from '../config/env';
-import {slotsFor,createHold} from '../services/availability.service'; import {createBookingFromHold,validateCoupon,cancelBooking,reschedule,verifyRazorpaySignature,quoteBooking} from '../services/booking.service'; import {notify} from '../services/notification.service'; import {toMinutes} from '../utils/time';
+import {slotsFor,createHold,stationsAvailability} from '../services/availability.service'; import {createBookingFromHold,validateCoupon,cancelBooking,reschedule,verifyRazorpaySignature,quoteBooking} from '../services/booking.service'; import {notify} from '../services/notification.service'; import {toMinutes} from '../utils/time';
 export const api=Router(); const ok=(res:any,d:any)=>res.json({data:d});
 const reg=z.object({name:z.string().min(2),phone:z.string().regex(/^[6-9]\d{9}$/),email:z.string().email().optional().or(z.literal('')),password:z.string().min(8)});
 api.post('/auth/register',async(req,res,next)=>{try{ const b=reg.parse(req.body); if(await User.findOne({phone:b.phone})) return res.status(409).json({error:'PHONE_EXISTS'}); const u:any=await User.create({name:b.name,phone:b.phone,phoneSet:true,email:b.email||undefined,passwordHash:await bcrypt.hash(b.password,12)}); ok(res,{user:safe(u),access:accessToken(u._id,u.role),refresh:refreshToken(u._id)});}catch(e){next(e)}});
@@ -35,20 +35,23 @@ api.get('/games',async(req,res,next)=>{try{ const q:any={status:'active'}; if(re
 api.get('/games/:id',async(req,res,next)=>{try{ ok(res,await Game.findById(req.params.id)); }catch(e){next(e)}});
 api.get('/offers',async(_req,res,next)=>{try{ ok(res,await Coupon.find({active:true,endsAt:{$gte:new Date()}})); }catch(e){next(e)}});
 api.get('/availability',requireAuth,async(req,res,next)=>{try{ const {parlorId,stationId,date}=req.query as any; ok(res,await slotsFor(parlorId,stationId,date)); }catch(e){next(e)}});
-api.get('/availability/stations',requireAuth,async(req,res,next)=>{try{ const {parlorId,date,start,end,experienceId,experienceSlug,playerCount,gameIds}=req.query as any;
- let exp:any=null; const ref=experienceSlug||experienceId;
- if(ref){ exp=await GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(String(ref))?{_id:ref}:{slug:ref}); if(!exp) return res.status(404).json({error:'EXPERIENCE_NOT_FOUND'}); }
- const players=Math.max(1,Math.floor(+playerCount||1));
- const wantedGames=gameIds?String(gameIds).split(',').filter(Boolean):[];
- const sts:any[]=await GamingStation.find({parlorId,status:'active'}).populate('consoleTypeId'); const out=[];
- for(const s of sts){
-   let compatible=true;
-   if(exp){ const ids=(exp.compatibleStationIds||[]).map(String); if(ids.length&&!ids.includes(String(s._id))) compatible=false;
-     if(players>Math.min(exp.maxPlayers||4,s.capacity||4)) compatible=false;
-     if(wantedGames.length&&(exp.compatibleGameIds||[]).length){ const okIds=new Set((exp.compatibleGameIds||[]).map(String)); if(wantedGames.some(id=>!okIds.has(id))) compatible=false; } }
-   const slots=await slotsFor(parlorId,String(s._id),date); const free=slots.filter(x=>x.startMin>=toMinutes(String(start))&&x.endMin<=toMinutes(String(end))).every(x=>x.available);
-   out.push({station:s,available:compatible&&free&&!s.maintenance,compatible});
- } ok(res,out);}catch(e){next(e)}});
+// One batched computation for any number of start times (see
+// stationsAvailability): the booking page used to fire one request per
+// start hour, each costing hundreds of sequential DB queries.
+async function availabilityQuery(q:any){
+ const ref=q.experienceSlug||q.experienceId; let exp:any=null;
+ if(ref){ exp=await GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(String(ref))?{_id:ref}:{slug:ref}); if(!exp) throw Object.assign(new Error('EXPERIENCE_NOT_FOUND'),{status:404}); }
+ return {parlorId:q.parlorId,date:q.date,exp,players:Math.max(1,Math.floor(+q.playerCount||1)),
+  wantedGames:q.gameIds?String(q.gameIds).split(',').filter(Boolean):[]};
+}
+api.get('/availability/stations',requireAuth,async(req,res,next)=>{try{ const {start,end}=req.query as any;
+ const byStart=await stationsAvailability({...await availabilityQuery(req.query),
+  ranges:[{start:String(start),startMin:toMinutes(String(start)),endMin:toMinutes(String(end))}]});
+ ok(res,byStart[String(start)]||[]);}catch(e){next(e)}});
+api.get('/availability/day',requireAuth,async(req,res,next)=>{try{ const {starts,duration}=req.query as any;
+ const durMin=Math.max(1,Math.round((+duration||1)*60));
+ const ranges=String(starts||'').split(',').filter(Boolean).map((start:string)=>({start,startMin:toMinutes(start),endMin:toMinutes(start)+durMin}));
+ ok(res,await stationsAvailability({...await availabilityQuery(req.query),ranges}));}catch(e){next(e)}});
 api.post('/availability/hold',requireAuth,async(req:Authed,res,next)=>{try{ const {stationId,date,start,end,experienceId,experienceSlug,playerCount,gameIds,couponCode}=req.body||{};
  const hours=(toMinutes(end)-toMinutes(start))/60;
  let quote:any=null;

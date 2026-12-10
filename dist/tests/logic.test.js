@@ -23,3 +23,11 @@ const pricing_2 = require("../src/utils/pricing");
     (0, vitest_1.it)('Wheel 150x1x2=300', () => { (0, vitest_1.expect)((0, pricing_2.quotePaise)(pricing_2.EXPERIENCE_RATES['steering-wheel'], 1, 2).totalPaise).toBe(30000); });
     (0, vitest_1.it)('WELCOME10 on 480 -> 432', () => { const q = (0, pricing_2.quotePaise)(pricing_2.EXPERIENCE_RATES.ps5, 2, 2, { type: 'percent', value: 10, minAmount: 100, maxDiscount: 100 }); (0, vitest_1.expect)(q.discountPaise).toBe(4800); (0, vitest_1.expect)(q.totalPaise).toBe(43200); });
 });
+// Batched availability (2026-12-10 live slowness fix): busy intervals are
+// fetched once for all stations; intervalFree must match per-slot isFree.
+const availability_service_2 = require("../src/services/availability.service");
+(0, vitest_1.describe)('batched availability intervalFree', () => {
+    const busy = [{ startMin: 720, endMin: 840 }]; // booked 12:00-14:00
+    (0, vitest_1.it)('blocks overlapping ranges', () => { (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 660, 780)).toBe(false); (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 780, 900)).toBe(false); (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 720, 840)).toBe(false); });
+    (0, vitest_1.it)('allows touching/adjacent ranges', () => { (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 600, 720)).toBe(true); (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 840, 960)).toBe(true); (0, vitest_1.expect)((0, availability_service_2.intervalFree)([], 720, 840)).toBe(true); });
+});

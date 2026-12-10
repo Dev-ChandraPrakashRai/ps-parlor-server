@@ -13,3 +13,11 @@ describe('ASTRANOVA per-person pricing',()=>{
   it('Wheel 150x1x2=300',()=>{expect(quotePaise(EXPERIENCE_RATES['steering-wheel'],1,2).totalPaise).toBe(30000)});
   it('WELCOME10 on 480 -> 432',()=>{const q=quotePaise(EXPERIENCE_RATES.ps5,2,2,{type:'percent',value:10,minAmount:100,maxDiscount:100}); expect(q.discountPaise).toBe(4800); expect(q.totalPaise).toBe(43200)});
 });
+// Batched availability (2026-12-10 live slowness fix): busy intervals are
+// fetched once for all stations; intervalFree must match per-slot isFree.
+import {intervalFree} from '../src/services/availability.service';
+describe('batched availability intervalFree',()=>{
+ const busy=[{startMin:720,endMin:840}]; // booked 12:00-14:00
+ it('blocks overlapping ranges',()=>{expect(intervalFree(busy,660,780)).toBe(false);expect(intervalFree(busy,780,900)).toBe(false);expect(intervalFree(busy,720,840)).toBe(false);});
+ it('allows touching/adjacent ranges',()=>{expect(intervalFree(busy,600,720)).toBe(true);expect(intervalFree(busy,840,960)).toBe(true);expect(intervalFree([],720,840)).toBe(true);});
+});

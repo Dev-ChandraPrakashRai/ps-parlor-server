@@ -8,10 +8,59 @@ export async function isFree(stationId:string,date:string,sMin:number,eMin:numbe
  const holds=await BookingHold.find({stationId,date,status:'active'});
  return !holds.some((h:any)=>!holdExpired(h.expiresAt)&&overlaps(sMin,eMin,h.startMin,h.endMin));
 }
+export interface BusyInterval{startMin:number;endMin:number}
+export function intervalFree(busy:BusyInterval[],sMin:number,eMin:number){
+ return !busy.some(b=>overlaps(sMin,eMin,b.startMin,b.endMin));
+}
+// All busy intervals for many stations on one date in TWO queries total.
+// The old path ran 2 sequential queries per slot per station (and the user
+// app called it once per start hour), i.e. thousands of Atlas round-trips
+// per booking-page load — the ~22s station loading seen live 2026-12-10.
+export async function busyByStation(stationIds:string[],date:string):Promise<Map<string,BusyInterval[]>>{
+ const out=new Map<string,BusyInterval[]>(stationIds.map(id=>[String(id),[]]));
+ if(!stationIds.length) return out;
+ const [bookings,holds]=await Promise.all([
+  Booking.find({stationId:{$in:stationIds},date,status:{$in:['confirmed','checked_in','pending']}}).select('stationId startMin endMin').lean(),
+  BookingHold.find({stationId:{$in:stationIds},date,status:'active',expiresAt:{$gt:new Date()}}).select('stationId startMin endMin').lean(),
+ ]);
+ for(const b of [...bookings,...holds] as any[]) out.get(String(b.stationId))?.push({startMin:b.startMin,endMin:b.endMin});
+ return out;
+}
 export async function slotsFor(parlorId:string,stationId:string,date:string){
- const parlor:any=await Parlor.findById(parlorId); if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
- const slots=generateSlots(parlor.openTime,parlor.closeTime,parlor.slotMinutes);
- const out=[]; for(const s of slots){ const past=isPastSlot(date,s.start); const free=past?false:await isFree(stationId,date,s.startMin,s.endMin); out.push({...s,available:!past&&free,past}); } return out;
+ const [parlor,busyMap]:any[]=await Promise.all([Parlor.findById(parlorId),busyByStation([stationId],date)]);
+ if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
+ const busy=busyMap.get(String(stationId))||[];
+ return generateSlots(parlor.openTime,parlor.closeTime,parlor.slotMinutes)
+  .map(s=>{ const past=isPastSlot(date,s.start); return {...s,available:!past&&intervalFree(busy,s.startMin,s.endMin),past}; });
+}
+// Availability rows for every station across several start times, computed
+// from one batched busy-interval fetch. Same row shape and same semantics
+// as the old per-range /availability/stations loop: a range is free when
+// every generated slot inside it is neither past nor busy.
+export async function stationsAvailability(opts:{parlorId:string;date:string;ranges:{start:string;startMin:number;endMin:number}[];exp?:any;players?:number;wantedGames?:string[]}){
+ const {parlorId,date,ranges,exp}=opts; const players=opts.players||1; const wantedGames=opts.wantedGames||[];
+ const [parlor,sts]:any[]=await Promise.all([
+  Parlor.findById(parlorId),
+  GamingStation.find({parlorId,status:'active'}).populate('consoleTypeId'),
+ ]);
+ if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
+ const busyMap=await busyByStation(sts.map((s:any)=>String(s._id)),date);
+ const daySlots=generateSlots(parlor.openTime,parlor.closeTime,parlor.slotMinutes)
+  .map(s=>({...s,past:isPastSlot(date,s.start)}));
+ const byStart:Record<string,any[]>={};
+ for(const r of ranges){
+  const inRange=daySlots.filter(x=>x.startMin>=r.startMin&&x.endMin<=r.endMin);
+  byStart[r.start]=sts.map((s:any)=>{
+   let compatible=true;
+   if(exp){ const ids=(exp.compatibleStationIds||[]).map(String); if(ids.length&&!ids.includes(String(s._id))) compatible=false;
+     if(players>Math.min(exp.maxPlayers||4,s.capacity||4)) compatible=false;
+     if(wantedGames.length&&(exp.compatibleGameIds||[]).length){ const okIds=new Set((exp.compatibleGameIds||[]).map(String)); if(wantedGames.some(id=>!okIds.has(id))) compatible=false; } }
+   const busy=busyMap.get(String(s._id))||[];
+   const free=inRange.every(x=>!x.past&&intervalFree(busy,x.startMin,x.endMin));
+   return {station:s,available:compatible&&free&&!s.maintenance,compatible};
+  });
+ }
+ return byStart;
 }
 export interface HoldOpts{experienceId?:string;experienceSlug?:string;playerCount?:number;gameIds?:string[];quote?:any;couponCode?:string}
 export async function resolveExperience(ref?:string){
