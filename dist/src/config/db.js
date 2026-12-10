@@ -41,6 +41,14 @@ const mongoose_1 = __importDefault(require("mongoose"));
 const fs_1 = __importDefault(require("fs"));
 const path_1 = __importDefault(require("path"));
 const env_1 = require("./env");
+const globalCache = globalThis;
+const cache = globalCache.__psParlorMongo ?? (globalCache.__psParlorMongo = { promise: null });
+const POOL_OPTIONS = {
+    maxPoolSize: 5,
+    minPoolSize: 0,
+    socketTimeoutMS: 45000,
+    maxIdleTimeMS: 60000,
+};
 // Local-test fallback: if MONGO_URI points at a local MongoDB that is not
 // installed/running (the common "ECONNREFUSED, server not reachable" case
 // on a home PC), start a bundled MongoDB automatically with its data kept
@@ -48,12 +56,15 @@ const env_1 = require("./env");
 // Production (Atlas mongodb+srv:// URI, or Netlify/Lambda) never uses this:
 // a failed cloud connection still fails loudly instead of silently
 // switching databases.
-async function connectDB() {
+async function connectOnce() {
     mongoose_1.default.set('strictQuery', true);
     const isLocal = /mongodb:\/\/(127\.0\.0\.1|localhost)/.test(env_1.env.mongo);
     const isServerless = !!(process.env.NETLIFY || process.env.AWS_LAMBDA_FUNCTION_NAME);
     try {
-        await mongoose_1.default.connect(env_1.env.mongo, { serverSelectionTimeoutMS: isLocal ? 3000 : 30000 });
+        await mongoose_1.default.connect(env_1.env.mongo, {
+            ...POOL_OPTIONS,
+            serverSelectionTimeoutMS: isLocal ? 3000 : 5000,
+        });
         console.log('Mongo connected');
         return;
     }
@@ -65,7 +76,22 @@ async function connectDB() {
         const dbPath = path_1.default.join(process.cwd(), '.mongo-data');
         fs_1.default.mkdirSync(dbPath, { recursive: true });
         const mongod = await MongoMemoryServer.create({ instance: { dbPath, storageEngine: 'wiredTiger' } });
-        await mongoose_1.default.connect(mongod.getUri('ps_parlor'));
+        await mongoose_1.default.connect(mongod.getUri('ps_parlor'), { ...POOL_OPTIONS });
         console.log('Built-in MongoDB connected. Data is saved in server/.mongo-data');
     }
+}
+async function connectDB() {
+    // Already connected (warm container): reuse, open nothing new.
+    if (mongoose_1.default.connection.readyState === 1)
+        return;
+    // A connect is already in flight (concurrent cold starts): share it.
+    if (cache.promise && mongoose_1.default.connection.readyState === 2)
+        return cache.promise;
+    cache.promise = connectOnce().catch((e) => {
+        // Clear the cache so the next request retries instead of reusing a
+        // rejected promise forever.
+        cache.promise = null;
+        throw e;
+    });
+    return cache.promise;
 }
