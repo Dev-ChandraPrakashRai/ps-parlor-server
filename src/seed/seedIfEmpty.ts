@@ -17,8 +17,8 @@ export async function seedIfEmpty(){
   const ps5:any=await ConsoleType.create({name:'PS5 Premium',slug:'ps5',description:'4K • 120 FPS • Latest Games',pricePerHour:150,features:['4K TV','DualSense controller','Latest games']});
   const ps4:any=await ConsoleType.create({name:'PS4 Classic',slug:'ps4',description:'Full HD • Great Games Collection',pricePerHour:100,features:['FHD TV','Classic library']});
   for(let i=1;i<=4;i++) await GamingStation.create({parlorId:parlor._id,name:`Station ${i}`,consoleTypeId:i<=3?ps5._id:ps4._id,displaySpec:i<=3?'PS5 • 4K TV':'PS4 • FHD TV',features:['Premium Controller']});
-  const games=[['FC 26','Sports','ps5'],['Spider-Man 2','Action','ps5'],['God of War Ragnarök','Action','ps5'],['Mortal Kombat','Fighting','ps5'],['GTA V','Open World','ps4'],['Call of Duty','Shooter','ps5'],['Tekken 8','Fighting','ps5'],['WWE 2K','Sports','ps4']];
-  for(const [title,genre,slug] of games) await Game.create({title,genre,consoleSlugs:[slug],description:`${title} — available at the parlor.`,multiplayer:'1-2 players',featured:true,cover:'https://images.unsplash.com/photo-1552820728-b15a04b47b19?w=800'});
+  const games=[['FC 26','Sports','ps5','/games/fc-26.jpg'],['Spider-Man 2','Action','ps5','/games/spider-man-2.jpg'],['God of War Ragnarök','Action','ps5','/games/god-of-war-ragnarok.jpg'],['Mortal Kombat','Fighting','ps5','/games/mortal-kombat.jpg'],['GTA V','Open World','ps4','/games/gta-v.jpg'],['Call of Duty','Shooter','ps5','/games/call-of-duty.jpg'],['Tekken 8','Fighting','ps5','/games/tekken-8.jpg'],['WWE 2K','Sports','ps4','/games/wwe-2k.jpg']];
+  for(const [title,genre,slug,cover] of games) await Game.create({title,genre,consoleSlugs:[slug],description:`${title} — available at the parlor.`,multiplayer:'1-2 players',featured:true,cover});
   await Coupon.create({code:'WELCOME10',type:'percent',value:10,minAmount:100,maxDiscount:100,endsAt:new Date(Date.now()+90*86400000),title:'10% off',description:'10% off up to ₹100'});
   console.log('Seed complete, parlor',parlor._id.toString());
 }

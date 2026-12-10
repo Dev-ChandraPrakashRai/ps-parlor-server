@@ -2,3 +2,4 @@ node_modules/
 # dist is committed for no-build hosts (Glitch)
 .env
 *.log
+.mongo-data/

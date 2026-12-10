@@ -5,16 +5,20 @@ import {createHold} from '../services/availability.service';
 import {createBookingFromHold,cancelBooking,reschedule} from '../services/booking.service';
 import {notify} from '../services/notification.service';
 import {toMinutes,toHHMM} from '../utils/time';
+import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
 
-// ── AUTH ────────────────────────────────────────────────────────────────────
-// Dev phase: intentionally NO authentication on /api/admin — the owner's
-// admin spec requires the admin app to open straight on the Dashboard with
-// no login. Before any production deploy, auth slots in HERE and nowhere
-// else: mount requireAuth + requireRole('admin') from ../middleware/auth
-// on this router (admin.use(requireAuth, requireRole('admin'))). Every
-// route below is written assuming that guard will sit in front of it.
-// ────────────────────────────────────────────────────────────────────────────
+// ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
+// One FIXED Admin ID + Password, embedded in backend code config
+// (src/config/admin.config.ts) — never in the frontend bundle, no signup,
+// no reset. Change = edit that file + bump credential version.
+// Session = opaque token in HttpOnly cookie, hashed in MongoDB,
+// 12h absolute / 2h idle expiry, CSRF header required on mutations.
 export const admin=Router(); const ok=(res:any,d:any)=>res.json({data:d});
+admin.post('/auth/login',adminLogin);
+admin.get('/auth/session',adminSessionInfo);
+admin.post('/auth/activity',adminActivity);
+admin.post('/auth/logout',adminLogout);
+admin.use(requireAdmin);
 const todayStr=()=>new Date().toISOString().slice(0,10);
 
 // ── helpers ─────────────────────────────────────────────────────────────────
@@ -80,7 +84,7 @@ admin.post('/bookings/:id/check-in',async(req,res,next)=>{try{
   if(req.body?.token&&req.body.token!==b.qrToken) return res.status(400).json({error:'TOKEN_MISMATCH',valid:false,message:'QR token does not match this booking'});
   if(b.status==='checked_in') return res.status(400).json({error:'ALREADY_CHECKED_IN',valid:false});
   if(b.status!=='confirmed') return res.status(400).json({error:'CANNOT_CHECK_IN',valid:false,message:`Cannot check in a ${b.status} booking`});
-  b.status='checked_in'; await b.save();
+  b.status='checked_in'; b.checkedInAt=new Date(); b.version=(b.version||1)+1; await b.save();
   await notify(String(b.userId),'checkin','Checked in',`You are checked in for booking ${b.code}`,String(b._id));
   ok(res,await bookingDetail(req.params.id));
 }catch(e){next(e)}});
@@ -99,15 +103,18 @@ admin.post('/bookings/:id/reschedule',async(req,res,next)=>{try{
 admin.post('/bookings/:id/mark-paid',async(req,res,next)=>{try{
   const b:any=await findBookingDoc(req.params.id); if(!b) return res.status(404).json({error:'NOT_FOUND'});
   if(b.paymentStatus==='paid') return res.status(400).json({error:'ALREADY_PAID'});
-  b.paymentStatus='paid'; if(b.status==='pending') b.status='confirmed'; await b.save();
-  await Payment.create({bookingId:b._id,userId:b.userId,provider:b.paymentMethod==='upi'?'upi':'manual',method:b.paymentMethod==='upi'?'UPI':(req.body?.method||'Cash'),amount:b.total,status:'paid'});
+  const ref=String(req.body?.transactionReference||req.body?.reference||'').trim();
+  if(ref){ const dup=await Payment.findOne({transactionReference:ref,kind:'collection',status:'paid'}); if(dup) return res.status(409).json({error:'DUPLICATE_REFERENCE',message:'This UPI reference is already recorded for another payment'}); }
+  b.paymentStatus='paid'; if(b.status==='pending') b.status='confirmed'; if(ref) b.paymentReference=ref; b.version=(b.version||1)+1; await b.save();
+  await Payment.create({bookingId:b._id,userId:b.userId,provider:b.paymentMethod==='upi'?'upi':'manual',method:b.paymentMethod==='upi'?'UPI':(req.body?.method||'Cash'),kind:'collection',channel:b.source==='walkin'?'counter':'online',transactionReference:ref||undefined,occurredAt:new Date(),amount:b.total,status:'paid'});
   await notify(String(b.userId),'payment','Payment confirmed',`Payment for booking ${b.code} is confirmed. Your slot is booked!`,String(b._id));
   ok(res,await bookingDetail(req.params.id));
 }catch(e){next(e)}});
 admin.post('/bookings/:id/complete',async(req,res,next)=>{try{
   const b:any=await findBookingDoc(req.params.id); if(!b) return res.status(404).json({error:'NOT_FOUND'});
   if(!['checked_in','confirmed'].includes(b.status)) return res.status(400).json({error:'CANNOT_COMPLETE',message:`Cannot complete a ${b.status} booking`});
-  b.status='completed'; await b.save(); ok(res,await bookingDetail(req.params.id));
+  if(b.paymentStatus!=='paid'&&b.paymentStatus!=='pay_at_parlor') return res.status(422).json({error:'UNPAID_BOOKING',message:'Collect payment before completing this booking'});
+  b.status='completed'; b.actualEndAt=new Date(); b.version=(b.version||1)+1; await b.save(); ok(res,await bookingDetail(req.params.id));
 }catch(e){next(e)}});
 
 // ── walk-in booking ─────────────────────────────────────────────────────────
@@ -239,4 +246,127 @@ admin.put('/parlor',async(req,res,next)=>{try{
   for(const k of ['name','description','phone','address','city','lat','lng','images','facilities','rules','openTime','closeTime','payAtParlor','upiId','upiName','cancellationPolicy','cancelFreeHours','bookingHorizonDays','slotMinutes','status']) if(b[k]!==undefined) p[k]=b[k];
   if(b.openTime&&b.closeTime&&toMinutes(b.openTime)>=toMinutes(b.closeTime)) return res.status(400).json({error:'INVALID_HOURS',message:'openTime must be before closeTime'});
   await p.save(); ok(res,p);
+}catch(e){next(e)}});
+
+// ── Admin Blueprint extensions: occupancy, availability, activity, reports,
+//    QR lookup, payment reject/refund, quote, system health ─────────────────
+// NOTE (reconciled with actual code): bookings store date + start/end strings
+// (Asia/Kolkata wall time) and money in rupees, not UTC timestamps/paise.
+// These endpoints derive occupancy/reports from those fields; the shared
+// hold+overlap engine remains the double-booking guard (local built-in
+// MongoDB is single-node, so multi-document transactions are not available
+// locally — see blueprint deviation note in RUN_LOCAL.md).
+function istNow(){ const n=new Date(new Date().toLocaleString('en-US',{timeZone:'Asia/Kolkata'})); return n; }
+function istToday(){ const n=istNow(); return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}-${String(n.getDate()).padStart(2,'0')}`; }
+function allowedActions(b:any){
+  const a:string[]=[];
+  if(b.paymentStatus==='upi_pending') a.push('verify-payment','cancel');
+  if(b.status==='confirmed'&&b.paymentStatus==='paid') a.push('check-in','cancel','reschedule');
+  if(b.status==='confirmed'&&b.paymentStatus==='pay_at_parlor') a.push('collect-payment','check-in','cancel','reschedule');
+  if(b.status==='checked_in'&&b.paymentStatus!=='paid') a.push('collect-payment');
+  if(b.status==='checked_in'&&b.paymentStatus==='paid') a.push('complete');
+  if(b.status==='pending'&&b.paymentStatus!=='upi_pending') a.push('cancel');
+  return a;
+}
+admin.get('/system/health',async(_req,res)=>ok(res,{status:'ok',databaseConnected:true,serverNow:new Date().toISOString(),istToday:istToday(),version:'admin-blueprint-1'}));
+admin.get('/occupancy',async(req,res,next)=>{try{
+  const date=String(req.query.date||istToday()); const now=istNow(); const nowMin=now.getHours()*60+now.getMinutes(); const isToday=date===istToday();
+  const stations:any[]=await GamingStation.find().populate('consoleTypeId').sort({name:1});
+  const bookings:any[]=await popBooking(Booking.find({date,status:{$in:['confirmed','checked_in','pending']}}).sort({startMin:1}));
+  const out=stations.map((s:any)=>{
+    const mine=bookings.filter((b:any)=>String(b.stationId?._id||b.stationId)===String(s._id));
+    const active=mine.find((b:any)=>b.status==='checked_in');
+    const current=isToday?mine.find((b:any)=>b.status==='confirmed'&&b.startMin<=nowMin&&nowMin<b.endMin):null;
+    const next=mine.find((b:any)=>['confirmed','pending'].includes(b.status)&&(!isToday||b.startMin>nowMin));
+    let state='available';
+    if(s.maintenance) state='maintenance'; else if(s.status!=='active') state='inactive';
+    else if(active) state=(isToday&&nowMin>=active.endMin)?'overrun':'playing';
+    else if(current) state='reserved';
+    else if(next&&isToday&&next.startMin-nowMin<=15) state='arriving_soon';
+    return {station:s,state,activeBooking:active||null,currentBooking:current||null,nextBooking:next||null,acceptingBookings:s.status==='active'&&!s.maintenance};
+  });
+  ok(res,{date,serverNow:new Date().toISOString(),stations:out});
+}catch(e){next(e)}});
+admin.get('/availability',async(req,res,next)=>{try{
+  const date=String(req.query.date||istToday()); const parlor:any=await Parlor.findOne();
+  const open=toMinutes(parlor?.openTime||'10:00'), close=toMinutes(parlor?.closeTime||'23:00');
+  const stations:any[]=await GamingStation.find().populate('consoleTypeId').sort({name:1});
+  const bookings:any[]=await Booking.find({date,status:{$in:['confirmed','checked_in','pending']}});
+  const now=istNow(); const nowMin=now.getHours()*60+now.getMinutes(); const isToday=date===istToday();
+  const out=stations.map((s:any)=>{
+    const slots=[];
+    for(let m=open;m<close;m+=60){
+      const taken=bookings.some((b:any)=>String(b.stationId)===String(s._id)&&m<b.endMin&&b.startMin<m+60);
+      let state='available';
+      if(s.maintenance) state='maintenance'; else if(s.status!=='active') state='inactive';
+      else if(isToday&&m+60<=nowMin) state='past'; else if(taken) state='reserved';
+      slots.push({start:toHHMM(m),end:toHHMM(m+60),startMin:m,endMin:m+60,state});
+    }
+    return {stationId:String(s._id),name:s.name,console:s.consoleTypeId,pricePerHour:s.consoleTypeId?.pricePerHour,acceptingBookings:s.status==='active'&&!s.maintenance,slots};
+  });
+  ok(res,{date,timezone:'Asia/Kolkata',serverNow:new Date().toISOString(),stations:out});
+}catch(e){next(e)}});
+admin.get('/activity',async(_req,res,next)=>{try{
+  const bs:any[]=await popBooking(Booking.find().sort({createdAt:-1}).limit(20));
+  const ps:any[]=await Payment.find({status:'paid'}).sort({createdAt:-1}).limit(20).populate({path:'bookingId',select:'code'});
+  const items=[
+    ...bs.map((b:any)=>({type:'booking',at:b.createdAt,text:`Booking ${b.code} · ${b.userId?.name||'Customer'} · ${b.date} ${b.start} · ₹${b.total} · ${b.status}/${b.paymentStatus}`})),
+    ...ps.map((p:any)=>({type:'payment',at:p.createdAt,text:`${p.kind==='refund'?'Refund':'Payment'} ₹${p.amount} · ${p.method||''} · ${p.bookingId?.code||''}`})),
+  ].sort((a,b)=>new Date(b.at).getTime()-new Date(a.at).getTime()).slice(0,30);
+  ok(res,{items});
+}catch(e){next(e)}});
+admin.get('/reports',async(req,res,next)=>{try{
+  const to=String(req.query.to||istToday()); const from=String(req.query.from||to);
+  const pays:any[]=await Payment.find({status:'paid',createdAt:{$gte:new Date(`${from}T00:00:00+05:30`),$lte:new Date(`${to}T23:59:59+05:30`)}});
+  const collections=pays.filter((p:any)=>p.kind!=='refund'); const refunds=pays.filter((p:any)=>p.kind==='refund');
+  const sum=(arr:any[])=>arr.reduce((s,p)=>s+(p.amount||0),0);
+  const bookings:any[]=await Booking.find({date:{$gte:from,$lte:to}});
+  const byDay:any={}; for(const p of collections){ const d=new Date(p.createdAt).toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'}); byDay[d]=(byDay[d]||0)+(p.amount||0); }
+  const hourly:any={}; for(const b of bookings){ if(b.status!=='cancelled') hourly[b.start]=(hourly[b.start]||0)+1; }
+  const gameCount:any={}; const allGames:any[]=await Game.find(); const gname:any={}; allGames.forEach((g:any)=>gname[String(g._id)]=g.title);
+  for(const b of bookings) for(const gid of (b.gameIds||[])) gameCount[gname[String(gid)]||'Game']=(gameCount[gname[String(gid)]||'Game']||0)+1;
+  const stations:any[]=await GamingStation.find();
+  const stationUtil=stations.map((s:any)=>{ const mins=bookings.filter((b:any)=>String(b.stationId)===String(s._id)&&b.status!=='cancelled').reduce((sum2:number,b:any)=>sum2+(b.endMin-b.startMin),0); return {station:s.name,bookedMinutes:mins}; });
+  ok(res,{from,to,summary:{gross:sum(collections),cash:sum(collections.filter((p:any)=>/cash/i.test(p.method||''))),upi:sum(collections.filter((p:any)=>/upi/i.test(p.method||''))),refunds:sum(refunds),net:sum(collections)-sum(refunds),totalBookings:bookings.length,cancelled:bookings.filter((b:any)=>b.status==='cancelled').length,walkIns:bookings.filter((b:any)=>b.source==='walkin').length},revenueSeries:Object.entries(byDay).sort().map(([date,amount])=>({date,amount})),hourlyBookings:Object.entries(hourly).sort().map(([hour,count])=>({hour,count})),stationUtilization:stationUtil,gameSelections:Object.entries(gameCount).map(([game,count])=>({game,count})).sort((a:any,b:any)=>b.count-a.count)});
+}catch(e){next(e)}});
+admin.post('/bookings/quote',async(req,res,next)=>{try{
+  const {stationId,durationHours,couponCode}=req.body||{}; const st:any=await GamingStation.findById(stationId).populate('consoleTypeId');
+  if(!st) return res.status(404).json({error:'STATION_NOT_FOUND'});
+  const hours=+durationHours||1; const subtotal=(st.consoleTypeId?.pricePerHour||0)*hours; let discount=0;
+  if(couponCode){ const c:any=await Coupon.findOne({code:String(couponCode).toUpperCase(),active:true}); if(c){ discount=c.type==='percent'?Math.min(Math.round(subtotal*c.value/100),c.maxDiscount||Infinity):c.value; } }
+  ok(res,{stationId,hourlyRate:st.consoleTypeId?.pricePerHour,durationHours:hours,subtotal,discount,total:subtotal-discount,expiresAt:new Date(Date.now()+2*60000)});
+}catch(e){next(e)}});
+admin.post('/bookings/qr-lookup',async(req,res,next)=>{try{
+  const {token,bookingCode}=req.body||{};
+  let b:any=null;
+  if(token) b=await Booking.findOne({qrToken:String(token)});
+  if(!b&&bookingCode) b=await Booking.findOne({code:String(bookingCode).toUpperCase()});
+  if(!b) return res.status(404).json({error:'NOT_FOUND',message:'No booking found for this QR/code'});
+  const detail:any=await bookingDetail(String(b._id));
+  const reasons:string[]=[];
+  if(b.status==='cancelled') reasons.push('Booking is cancelled');
+  if(b.status==='checked_in') reasons.push('Already checked in');
+  if(b.status==='completed') reasons.push('Booking already completed');
+  if(b.paymentStatus==='upi_pending') reasons.push('UPI payment not verified yet');
+  if(b.date!==istToday()) reasons.push(`Booking is for ${b.date}, not today`);
+  ok(res,{booking:detail,eligibleForCheckIn:reasons.length===0&&b.status==='confirmed',blockingReasons:reasons,allowedActions:allowedActions(b)});
+}catch(e){next(e)}});
+admin.post('/bookings/:id/reject-payment',async(req,res,next)=>{try{
+  const b:any=await findBookingDoc(req.params.id); if(!b) return res.status(404).json({error:'NOT_FOUND'});
+  if(b.paymentStatus!=='upi_pending') return res.status(400).json({error:'NOT_UPI_PENDING'});
+  b.paymentStatus='pending'; b.version=(b.version||1)+1; await b.save();
+  await notify(String(b.userId),'payment','UPI payment not received',`We could not verify UPI payment for booking ${b.code}. Please pay at the counter or contact the parlor.`,String(b._id));
+  ok(res,await bookingDetail(req.params.id));
+}catch(e){next(e)}});
+admin.post('/bookings/:id/refunds',async(req,res,next)=>{try{
+  const b:any=await findBookingDoc(req.params.id); if(!b) return res.status(404).json({error:'NOT_FOUND'});
+  const amount=+req.body?.amount||0; if(!(amount>0)) return res.status(400).json({error:'INVALID_AMOUNT'});
+  const collected:any[]=await Payment.find({bookingId:b._id,status:'paid',kind:'collection'});
+  const refunded:any[]=await Payment.find({bookingId:b._id,status:'paid',kind:'refund'});
+  const maxRefund=collected.reduce((s,p)=>s+(p.amount||0),0)-refunded.reduce((s,p)=>s+(p.amount||0),0);
+  if(amount>maxRefund) return res.status(422).json({error:'REFUND_EXCEEDS_COLLECTED',message:`Maximum refundable is ₹${maxRefund}`});
+  const entry=await Payment.create({bookingId:b._id,userId:b.userId,provider:'manual',method:req.body?.method||'UPI',kind:'refund',transactionReference:String(req.body?.transactionReference||'').trim()||undefined,occurredAt:new Date(),amount,status:'paid'});
+  if(b.cancel){ b.cancel.refundAmount=(b.cancel.refundAmount||0)+amount; b.cancel.refundStatus='refunded'; }
+  b.version=(b.version||1)+1; await b.save();
+  ok(res,{ledgerEntry:entry,booking:await bookingDetail(req.params.id)});
 }catch(e){next(e)}});

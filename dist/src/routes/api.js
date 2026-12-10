@@ -25,13 +25,13 @@ exports.api.post('/auth/register', async (req, res, next) => { try {
     const b = reg.parse(req.body);
     if (await models_1.User.findOne({ phone: b.phone }))
         return res.status(409).json({ error: 'PHONE_EXISTS' });
-    const u = await models_1.User.create({ name: b.name, phone: b.phone, email: b.email || undefined, passwordHash: await bcryptjs_1.default.hash(b.password, 12) });
+    const u = await models_1.User.create({ name: b.name, phone: b.phone, phoneSet: true, email: b.email || undefined, passwordHash: await bcryptjs_1.default.hash(b.password, 12) });
     ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 }
 catch (e) {
     next(e);
 } });
-const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, age: u.age, avatar: u.avatar, role: u.role });
+const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, age: u.age, phoneSet: !!u.phoneSet, avatar: u.avatar, role: u.role });
 // Placeholder phone for email/Google-only accounts (User.phone is required+unique).
 async function placeholderPhone(email) { let base = '9' + Array.from(crypto_1.default.createHash('md5').update(email.toLowerCase()).digest()).map(b => String(b % 10)).join('').slice(0, 9); let phone = base; let n = 0; while (await models_1.User.findOne({ phone })) {
     n++;
@@ -354,7 +354,16 @@ exports.api.post('/bookings/:id/upi-paid', auth_1.requireAuth, async (req, res, 
         return res.status(404).json({ error: 'NOT_FOUND' });
     if (b.paymentStatus !== 'upi_pending')
         return res.status(400).json({ error: 'NOT_UPI_BOOKING' });
+    const ref = String(req.body?.transactionReference || '').trim();
+    if (ref) {
+        const dup = await models_1.Booking.findOne({ paymentReference: ref, _id: { $ne: b._id } });
+        if (dup)
+            return res.status(409).json({ error: 'DUPLICATE_REFERENCE', message: 'This UTR is already used for another booking' });
+        b.paymentReference = ref;
+    }
     b.paymentMethod = 'upi';
+    b.paymentClaimedAt = new Date();
+    b.version = (b.version || 1) + 1;
     await b.save();
     await (0, notification_service_1.notify)(req.user.id, 'payment', 'UPI payment marked', 'You marked UPI payment for booking ' + b.code + '. The parlor will verify and confirm it.', String(b._id));
     ok(res, b);
@@ -396,6 +405,16 @@ catch (e) {
 } });
 exports.api.patch('/profile', auth_1.requireAuth, async (req, res, next) => { try {
     const u = await models_1.User.findById(req.user.id);
+    if (req.body.phone != null) {
+        const phone = String(req.body.phone).replace(/\D/g, '').slice(-10);
+        if (!/^[6-9]\d{9}$/.test(phone))
+            return res.status(400).json({ error: 'INVALID_PHONE', message: 'Valid 10-digit mobile number dalo' });
+        const dup = await models_1.User.findOne({ phone, _id: { $ne: u._id } });
+        if (dup)
+            return res.status(409).json({ error: 'PHONE_EXISTS', message: 'Ye number pehle se kisi account pe hai' });
+        u.phone = phone;
+        u.phoneSet = true;
+    }
     Object.assign(u, { name: req.body.name ?? u.name, email: req.body.email ?? u.email, age: req.body.age != null ? +req.body.age : u.age, avatar: req.body.avatar ?? u.avatar, pushToken: req.body.pushToken ?? u.pushToken });
     await u.save();
     ok(res, safe(u));

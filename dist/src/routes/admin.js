@@ -14,16 +14,20 @@ const availability_service_1 = require("../services/availability.service");
 const booking_service_1 = require("../services/booking.service");
 const notification_service_1 = require("../services/notification.service");
 const time_1 = require("../utils/time");
-// ── AUTH ────────────────────────────────────────────────────────────────────
-// Dev phase: intentionally NO authentication on /api/admin — the owner's
-// admin spec requires the admin app to open straight on the Dashboard with
-// no login. Before any production deploy, auth slots in HERE and nowhere
-// else: mount requireAuth + requireRole('admin') from ../middleware/auth
-// on this router (admin.use(requireAuth, requireRole('admin'))). Every
-// route below is written assuming that guard will sit in front of it.
-// ────────────────────────────────────────────────────────────────────────────
+const adminAuth_1 = require("../middleware/adminAuth");
+// ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
+// One FIXED Admin ID + Password, embedded in backend code config
+// (src/config/admin.config.ts) — never in the frontend bundle, no signup,
+// no reset. Change = edit that file + bump credential version.
+// Session = opaque token in HttpOnly cookie, hashed in MongoDB,
+// 12h absolute / 2h idle expiry, CSRF header required on mutations.
 exports.admin = (0, express_1.Router)();
 const ok = (res, d) => res.json({ data: d });
+exports.admin.post('/auth/login', adminAuth_1.adminLogin);
+exports.admin.get('/auth/session', adminAuth_1.adminSessionInfo);
+exports.admin.post('/auth/activity', adminAuth_1.adminActivity);
+exports.admin.post('/auth/logout', adminAuth_1.adminLogout);
+exports.admin.use(adminAuth_1.requireAdmin);
 const todayStr = () => new Date().toISOString().slice(0, 10);
 // ── helpers ─────────────────────────────────────────────────────────────────
 // Admin screens address bookings by their public code (PSB…) as well as by
@@ -128,6 +132,8 @@ exports.admin.post('/bookings/:id/check-in', async (req, res, next) => {
         if (b.status !== 'confirmed')
             return res.status(400).json({ error: 'CANNOT_CHECK_IN', valid: false, message: `Cannot check in a ${b.status} booking` });
         b.status = 'checked_in';
+        b.checkedInAt = new Date();
+        b.version = (b.version || 1) + 1;
         await b.save();
         await (0, notification_service_1.notify)(String(b.userId), 'checkin', 'Checked in', `You are checked in for booking ${b.code}`, String(b._id));
         ok(res, await bookingDetail(req.params.id));
@@ -171,11 +177,20 @@ exports.admin.post('/bookings/:id/mark-paid', async (req, res, next) => {
             return res.status(404).json({ error: 'NOT_FOUND' });
         if (b.paymentStatus === 'paid')
             return res.status(400).json({ error: 'ALREADY_PAID' });
+        const ref = String(req.body?.transactionReference || req.body?.reference || '').trim();
+        if (ref) {
+            const dup = await models_1.Payment.findOne({ transactionReference: ref, kind: 'collection', status: 'paid' });
+            if (dup)
+                return res.status(409).json({ error: 'DUPLICATE_REFERENCE', message: 'This UPI reference is already recorded for another payment' });
+        }
         b.paymentStatus = 'paid';
         if (b.status === 'pending')
             b.status = 'confirmed';
+        if (ref)
+            b.paymentReference = ref;
+        b.version = (b.version || 1) + 1;
         await b.save();
-        await models_1.Payment.create({ bookingId: b._id, userId: b.userId, provider: b.paymentMethod === 'upi' ? 'upi' : 'manual', method: b.paymentMethod === 'upi' ? 'UPI' : (req.body?.method || 'Cash'), amount: b.total, status: 'paid' });
+        await models_1.Payment.create({ bookingId: b._id, userId: b.userId, provider: b.paymentMethod === 'upi' ? 'upi' : 'manual', method: b.paymentMethod === 'upi' ? 'UPI' : (req.body?.method || 'Cash'), kind: 'collection', channel: b.source === 'walkin' ? 'counter' : 'online', transactionReference: ref || undefined, occurredAt: new Date(), amount: b.total, status: 'paid' });
         await (0, notification_service_1.notify)(String(b.userId), 'payment', 'Payment confirmed', `Payment for booking ${b.code} is confirmed. Your slot is booked!`, String(b._id));
         ok(res, await bookingDetail(req.params.id));
     }
@@ -190,7 +205,11 @@ exports.admin.post('/bookings/:id/complete', async (req, res, next) => {
             return res.status(404).json({ error: 'NOT_FOUND' });
         if (!['checked_in', 'confirmed'].includes(b.status))
             return res.status(400).json({ error: 'CANNOT_COMPLETE', message: `Cannot complete a ${b.status} booking` });
+        if (b.paymentStatus !== 'paid' && b.paymentStatus !== 'pay_at_parlor')
+            return res.status(422).json({ error: 'UNPAID_BOOKING', message: 'Collect payment before completing this booking' });
         b.status = 'completed';
+        b.actualEndAt = new Date();
+        b.version = (b.version || 1) + 1;
         await b.save();
         ok(res, await bookingDetail(req.params.id));
     }
@@ -519,6 +538,238 @@ exports.admin.put('/parlor', async (req, res, next) => {
             return res.status(400).json({ error: 'INVALID_HOURS', message: 'openTime must be before closeTime' });
         await p.save();
         ok(res, p);
+    }
+    catch (e) {
+        next(e);
+    }
+});
+// ── Admin Blueprint extensions: occupancy, availability, activity, reports,
+//    QR lookup, payment reject/refund, quote, system health ─────────────────
+// NOTE (reconciled with actual code): bookings store date + start/end strings
+// (Asia/Kolkata wall time) and money in rupees, not UTC timestamps/paise.
+// These endpoints derive occupancy/reports from those fields; the shared
+// hold+overlap engine remains the double-booking guard (local built-in
+// MongoDB is single-node, so multi-document transactions are not available
+// locally — see blueprint deviation note in RUN_LOCAL.md).
+function istNow() { const n = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' })); return n; }
+function istToday() { const n = istNow(); return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}-${String(n.getDate()).padStart(2, '0')}`; }
+function allowedActions(b) {
+    const a = [];
+    if (b.paymentStatus === 'upi_pending')
+        a.push('verify-payment', 'cancel');
+    if (b.status === 'confirmed' && b.paymentStatus === 'paid')
+        a.push('check-in', 'cancel', 'reschedule');
+    if (b.status === 'confirmed' && b.paymentStatus === 'pay_at_parlor')
+        a.push('collect-payment', 'check-in', 'cancel', 'reschedule');
+    if (b.status === 'checked_in' && b.paymentStatus !== 'paid')
+        a.push('collect-payment');
+    if (b.status === 'checked_in' && b.paymentStatus === 'paid')
+        a.push('complete');
+    if (b.status === 'pending' && b.paymentStatus !== 'upi_pending')
+        a.push('cancel');
+    return a;
+}
+exports.admin.get('/system/health', async (_req, res) => ok(res, { status: 'ok', databaseConnected: true, serverNow: new Date().toISOString(), istToday: istToday(), version: 'admin-blueprint-1' }));
+exports.admin.get('/occupancy', async (req, res, next) => {
+    try {
+        const date = String(req.query.date || istToday());
+        const now = istNow();
+        const nowMin = now.getHours() * 60 + now.getMinutes();
+        const isToday = date === istToday();
+        const stations = await models_1.GamingStation.find().populate('consoleTypeId').sort({ name: 1 });
+        const bookings = await popBooking(models_1.Booking.find({ date, status: { $in: ['confirmed', 'checked_in', 'pending'] } }).sort({ startMin: 1 }));
+        const out = stations.map((s) => {
+            const mine = bookings.filter((b) => String(b.stationId?._id || b.stationId) === String(s._id));
+            const active = mine.find((b) => b.status === 'checked_in');
+            const current = isToday ? mine.find((b) => b.status === 'confirmed' && b.startMin <= nowMin && nowMin < b.endMin) : null;
+            const next = mine.find((b) => ['confirmed', 'pending'].includes(b.status) && (!isToday || b.startMin > nowMin));
+            let state = 'available';
+            if (s.maintenance)
+                state = 'maintenance';
+            else if (s.status !== 'active')
+                state = 'inactive';
+            else if (active)
+                state = (isToday && nowMin >= active.endMin) ? 'overrun' : 'playing';
+            else if (current)
+                state = 'reserved';
+            else if (next && isToday && next.startMin - nowMin <= 15)
+                state = 'arriving_soon';
+            return { station: s, state, activeBooking: active || null, currentBooking: current || null, nextBooking: next || null, acceptingBookings: s.status === 'active' && !s.maintenance };
+        });
+        ok(res, { date, serverNow: new Date().toISOString(), stations: out });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.get('/availability', async (req, res, next) => {
+    try {
+        const date = String(req.query.date || istToday());
+        const parlor = await models_1.Parlor.findOne();
+        const open = (0, time_1.toMinutes)(parlor?.openTime || '10:00'), close = (0, time_1.toMinutes)(parlor?.closeTime || '23:00');
+        const stations = await models_1.GamingStation.find().populate('consoleTypeId').sort({ name: 1 });
+        const bookings = await models_1.Booking.find({ date, status: { $in: ['confirmed', 'checked_in', 'pending'] } });
+        const now = istNow();
+        const nowMin = now.getHours() * 60 + now.getMinutes();
+        const isToday = date === istToday();
+        const out = stations.map((s) => {
+            const slots = [];
+            for (let m = open; m < close; m += 60) {
+                const taken = bookings.some((b) => String(b.stationId) === String(s._id) && m < b.endMin && b.startMin < m + 60);
+                let state = 'available';
+                if (s.maintenance)
+                    state = 'maintenance';
+                else if (s.status !== 'active')
+                    state = 'inactive';
+                else if (isToday && m + 60 <= nowMin)
+                    state = 'past';
+                else if (taken)
+                    state = 'reserved';
+                slots.push({ start: (0, time_1.toHHMM)(m), end: (0, time_1.toHHMM)(m + 60), startMin: m, endMin: m + 60, state });
+            }
+            return { stationId: String(s._id), name: s.name, console: s.consoleTypeId, pricePerHour: s.consoleTypeId?.pricePerHour, acceptingBookings: s.status === 'active' && !s.maintenance, slots };
+        });
+        ok(res, { date, timezone: 'Asia/Kolkata', serverNow: new Date().toISOString(), stations: out });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.get('/activity', async (_req, res, next) => {
+    try {
+        const bs = await popBooking(models_1.Booking.find().sort({ createdAt: -1 }).limit(20));
+        const ps = await models_1.Payment.find({ status: 'paid' }).sort({ createdAt: -1 }).limit(20).populate({ path: 'bookingId', select: 'code' });
+        const items = [
+            ...bs.map((b) => ({ type: 'booking', at: b.createdAt, text: `Booking ${b.code} · ${b.userId?.name || 'Customer'} · ${b.date} ${b.start} · ₹${b.total} · ${b.status}/${b.paymentStatus}` })),
+            ...ps.map((p) => ({ type: 'payment', at: p.createdAt, text: `${p.kind === 'refund' ? 'Refund' : 'Payment'} ₹${p.amount} · ${p.method || ''} · ${p.bookingId?.code || ''}` })),
+        ].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()).slice(0, 30);
+        ok(res, { items });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.get('/reports', async (req, res, next) => {
+    try {
+        const to = String(req.query.to || istToday());
+        const from = String(req.query.from || to);
+        const pays = await models_1.Payment.find({ status: 'paid', createdAt: { $gte: new Date(`${from}T00:00:00+05:30`), $lte: new Date(`${to}T23:59:59+05:30`) } });
+        const collections = pays.filter((p) => p.kind !== 'refund');
+        const refunds = pays.filter((p) => p.kind === 'refund');
+        const sum = (arr) => arr.reduce((s, p) => s + (p.amount || 0), 0);
+        const bookings = await models_1.Booking.find({ date: { $gte: from, $lte: to } });
+        const byDay = {};
+        for (const p of collections) {
+            const d = new Date(p.createdAt).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+            byDay[d] = (byDay[d] || 0) + (p.amount || 0);
+        }
+        const hourly = {};
+        for (const b of bookings) {
+            if (b.status !== 'cancelled')
+                hourly[b.start] = (hourly[b.start] || 0) + 1;
+        }
+        const gameCount = {};
+        const allGames = await models_1.Game.find();
+        const gname = {};
+        allGames.forEach((g) => gname[String(g._id)] = g.title);
+        for (const b of bookings)
+            for (const gid of (b.gameIds || []))
+                gameCount[gname[String(gid)] || 'Game'] = (gameCount[gname[String(gid)] || 'Game'] || 0) + 1;
+        const stations = await models_1.GamingStation.find();
+        const stationUtil = stations.map((s) => { const mins = bookings.filter((b) => String(b.stationId) === String(s._id) && b.status !== 'cancelled').reduce((sum2, b) => sum2 + (b.endMin - b.startMin), 0); return { station: s.name, bookedMinutes: mins }; });
+        ok(res, { from, to, summary: { gross: sum(collections), cash: sum(collections.filter((p) => /cash/i.test(p.method || ''))), upi: sum(collections.filter((p) => /upi/i.test(p.method || ''))), refunds: sum(refunds), net: sum(collections) - sum(refunds), totalBookings: bookings.length, cancelled: bookings.filter((b) => b.status === 'cancelled').length, walkIns: bookings.filter((b) => b.source === 'walkin').length }, revenueSeries: Object.entries(byDay).sort().map(([date, amount]) => ({ date, amount })), hourlyBookings: Object.entries(hourly).sort().map(([hour, count]) => ({ hour, count })), stationUtilization: stationUtil, gameSelections: Object.entries(gameCount).map(([game, count]) => ({ game, count })).sort((a, b) => b.count - a.count) });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.post('/bookings/quote', async (req, res, next) => {
+    try {
+        const { stationId, durationHours, couponCode } = req.body || {};
+        const st = await models_1.GamingStation.findById(stationId).populate('consoleTypeId');
+        if (!st)
+            return res.status(404).json({ error: 'STATION_NOT_FOUND' });
+        const hours = +durationHours || 1;
+        const subtotal = (st.consoleTypeId?.pricePerHour || 0) * hours;
+        let discount = 0;
+        if (couponCode) {
+            const c = await models_1.Coupon.findOne({ code: String(couponCode).toUpperCase(), active: true });
+            if (c) {
+                discount = c.type === 'percent' ? Math.min(Math.round(subtotal * c.value / 100), c.maxDiscount || Infinity) : c.value;
+            }
+        }
+        ok(res, { stationId, hourlyRate: st.consoleTypeId?.pricePerHour, durationHours: hours, subtotal, discount, total: subtotal - discount, expiresAt: new Date(Date.now() + 2 * 60000) });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.post('/bookings/qr-lookup', async (req, res, next) => {
+    try {
+        const { token, bookingCode } = req.body || {};
+        let b = null;
+        if (token)
+            b = await models_1.Booking.findOne({ qrToken: String(token) });
+        if (!b && bookingCode)
+            b = await models_1.Booking.findOne({ code: String(bookingCode).toUpperCase() });
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND', message: 'No booking found for this QR/code' });
+        const detail = await bookingDetail(String(b._id));
+        const reasons = [];
+        if (b.status === 'cancelled')
+            reasons.push('Booking is cancelled');
+        if (b.status === 'checked_in')
+            reasons.push('Already checked in');
+        if (b.status === 'completed')
+            reasons.push('Booking already completed');
+        if (b.paymentStatus === 'upi_pending')
+            reasons.push('UPI payment not verified yet');
+        if (b.date !== istToday())
+            reasons.push(`Booking is for ${b.date}, not today`);
+        ok(res, { booking: detail, eligibleForCheckIn: reasons.length === 0 && b.status === 'confirmed', blockingReasons: reasons, allowedActions: allowedActions(b) });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.post('/bookings/:id/reject-payment', async (req, res, next) => {
+    try {
+        const b = await findBookingDoc(req.params.id);
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        if (b.paymentStatus !== 'upi_pending')
+            return res.status(400).json({ error: 'NOT_UPI_PENDING' });
+        b.paymentStatus = 'pending';
+        b.version = (b.version || 1) + 1;
+        await b.save();
+        await (0, notification_service_1.notify)(String(b.userId), 'payment', 'UPI payment not received', `We could not verify UPI payment for booking ${b.code}. Please pay at the counter or contact the parlor.`, String(b._id));
+        ok(res, await bookingDetail(req.params.id));
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.post('/bookings/:id/refunds', async (req, res, next) => {
+    try {
+        const b = await findBookingDoc(req.params.id);
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        const amount = +req.body?.amount || 0;
+        if (!(amount > 0))
+            return res.status(400).json({ error: 'INVALID_AMOUNT' });
+        const collected = await models_1.Payment.find({ bookingId: b._id, status: 'paid', kind: 'collection' });
+        const refunded = await models_1.Payment.find({ bookingId: b._id, status: 'paid', kind: 'refund' });
+        const maxRefund = collected.reduce((s, p) => s + (p.amount || 0), 0) - refunded.reduce((s, p) => s + (p.amount || 0), 0);
+        if (amount > maxRefund)
+            return res.status(422).json({ error: 'REFUND_EXCEEDS_COLLECTED', message: `Maximum refundable is ₹${maxRefund}` });
+        const entry = await models_1.Payment.create({ bookingId: b._id, userId: b.userId, provider: 'manual', method: req.body?.method || 'UPI', kind: 'refund', transactionReference: String(req.body?.transactionReference || '').trim() || undefined, occurredAt: new Date(), amount, status: 'paid' });
+        if (b.cancel) {
+            b.cancel.refundAmount = (b.cancel.refundAmount || 0) + amount;
+            b.cancel.refundStatus = 'refunded';
+        }
+        b.version = (b.version || 1) + 1;
+        await b.save();
+        ok(res, { ledgerEntry: entry, booking: await bookingDetail(req.params.id) });
     }
     catch (e) {
         next(e);
