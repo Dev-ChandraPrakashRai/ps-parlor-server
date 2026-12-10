@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.validateCoupon = validateCoupon;
+exports.quoteBooking = quoteBooking;
 exports.createBookingFromHold = createBookingFromHold;
 exports.cancelBooking = cancelBooking;
 exports.reschedule = reschedule;
@@ -11,8 +12,9 @@ exports.verifyRazorpaySignature = verifyRazorpaySignature;
 const crypto_1 = __importDefault(require("crypto"));
 const models_1 = require("../models");
 const pricing_1 = require("../utils/pricing");
-const tokens_1 = require("../utils/tokens");
 const availability_service_1 = require("./availability.service");
+const tokens_1 = require("../utils/tokens");
+const availability_service_2 = require("./availability.service");
 const time_1 = require("../utils/time");
 async function validateCoupon(code, userId, subtotal) { const c = await models_1.Coupon.findOne({ code: code.toUpperCase(), active: true }); if (!c)
     return { valid: false, reason: 'Invalid coupon' }; const now = new Date(); if (c.startsAt && now < c.startsAt)
@@ -20,7 +22,35 @@ async function validateCoupon(code, userId, subtotal) { const c = await models_1
     return { valid: false, reason: 'Coupon expired' }; if (c.totalLimit && c.usedCount >= c.totalLimit)
     return { valid: false, reason: 'Coupon usage limit reached' }; const used = c.usedBy.filter((u) => String(u) === userId).length; if (used >= (c.perUserLimit || 1))
     return { valid: false, reason: 'You have already used this coupon' }; const r = (0, pricing_1.applyCoupon)(subtotal, c); return { ...r, coupon: c }; }
+async function quoteBooking(userId, opts) {
+    const exp = await (0, availability_service_1.resolveExperience)(opts.experienceSlug || opts.experienceId);
+    if (!exp)
+        throw Object.assign(new Error('Experience required'), { status: 400, code: 'EXPERIENCE_REQUIRED' });
+    const hours = +opts.durationHours || 0;
+    const players = Math.floor(+opts.playerCount || 0);
+    if (![1, 2, 3].includes(hours))
+        throw Object.assign(new Error('Duration 1, 2 ya 3 hours hona chahiye'), { status: 400, code: 'DURATION_INVALID' });
+    if (players < (exp.minPlayers || 1) || players > (exp.maxPlayers || 4))
+        throw Object.assign(new Error(`Players ${exp.minPlayers || 1}-${exp.maxPlayers || 4} ke beech hone chahiye`), { status: 400, code: 'PLAYER_COUNT_INVALID' });
+    let coupon = null;
+    if (opts.couponCode) {
+        const subtotalRupees = exp.pricePerHourPerPersonPaise * hours * players / 100;
+        const v = await validateCoupon(opts.couponCode, userId, subtotalRupees);
+        if (!v.valid)
+            throw Object.assign(new Error(v.reason), { status: 400, code: 'COUPON_INVALID' });
+        coupon = v.coupon;
+    }
+    const q = (0, pricing_1.quotePaise)(exp.pricePerHourPerPersonPaise, hours, players, coupon);
+    if (!q.valid)
+        throw Object.assign(new Error(q.reason), { status: 400, code: 'COUPON_INVALID' });
+    return { experienceId: String(exp._id), experienceSlug: exp.slug, experienceName: exp.name, pricePerHourPerPersonPaise: exp.pricePerHourPerPersonPaise, ratePerPersonPerHour: exp.pricePerHourPerPersonPaise / 100, durationHours: hours, playerCount: players, subtotalPaise: q.subtotalPaise, discountPaise: q.discountPaise, totalPaise: q.totalPaise, subtotal: q.subtotalPaise / 100, discount: q.discountPaise / 100, total: q.totalPaise / 100, couponCode: coupon?.code || null };
+}
 async function createBookingFromHold(userId, holdId, opts) {
+    if (opts.idempotencyKey) {
+        const existing = await models_1.Booking.findOne({ idempotencyKey: opts.idempotencyKey, userId });
+        if (existing)
+            return existing;
+    }
     const hold = await models_1.BookingHold.findOne({ _id: holdId, userId, status: 'active' });
     if (!hold)
         throw Object.assign(new Error('Hold not found or expired'), { status: 409, code: 'HOLD_EXPIRED' });
@@ -32,19 +62,25 @@ async function createBookingFromHold(userId, holdId, opts) {
     const st = await models_1.GamingStation.findById(hold.stationId);
     const ct = await models_1.ConsoleType.findById(st.consoleTypeId);
     const hours = (hold.endMin - hold.startMin) / 60;
-    const priced = (0, pricing_1.priceFor)(hours, ct.pricePerHour, 0);
-    let discount = 0, coupon = null;
-    if (opts.couponCode) {
-        const v = await validateCoupon(opts.couponCode, userId, priced.subtotal);
+    // ASTRANOVA holds carry an immutable per-person quote snapshot; the booking
+    // is priced from that snapshot, never re-priced. Legacy/walk-in holds fall
+    // back to console per-hour pricing.
+    const hasQuote = hold.totalPaise != null && hold.subtotalPaise != null;
+    const priced = hasQuote ? { subtotal: hold.subtotalPaise / 100, tax: 0, total: hold.totalPaise / 100 } : (0, pricing_1.priceFor)(hours, ct.pricePerHour, 0);
+    let discount = hasQuote ? (hold.discountPaise || 0) / 100 : 0, coupon = null;
+    const couponCode = opts.couponCode || hold.couponCode;
+    if (couponCode) {
+        const v = await validateCoupon(couponCode, userId, priced.subtotal);
         if (!v.valid)
             throw Object.assign(new Error(v.reason), { status: 400, code: 'COUPON_INVALID' });
-        discount = v.discount || 0;
+        if (!hasQuote)
+            discount = v.discount || 0;
         coupon = v.coupon;
     }
     const parlor = await models_1.Parlor.findById(hold.parlorId);
     const payAt = !!opts.payAtParlor && parlor.payAtParlor;
     const isUpi = opts.paymentMethod === 'upi';
-    const bk = await models_1.Booking.create({ code: (0, tokens_1.bookingCode)(), userId, parlorId: hold.parlorId, stationId: hold.stationId, consoleTypeId: ct._id, date: hold.date, start: fmt(hold.startMin), end: fmt(hold.endMin), startMin: hold.startMin, endMin: hold.endMin, durationHours: hours, gameIds: opts.gameIds || [], source: opts.source || 'app', paymentMethod: opts.paymentMethod || (payAt ? 'counter' : undefined), subtotal: priced.subtotal, tax: 0, discount, total: priced.subtotal - discount, couponCode: coupon?.code, paymentStatus: isUpi ? 'upi_pending' : (payAt ? 'pay_at_parlor' : 'pending'), status: payAt ? 'confirmed' : 'pending', qrToken: (0, tokens_1.qrToken)() });
+    const bk = await models_1.Booking.create({ code: (0, tokens_1.bookingCode)(), userId, parlorId: hold.parlorId, stationId: hold.stationId, consoleTypeId: ct._id, date: hold.date, start: fmt(hold.startMin), end: fmt(hold.endMin), startMin: hold.startMin, endMin: hold.endMin, durationHours: hours, gameIds: opts.gameIds || [], source: opts.source || 'app', paymentMethod: opts.paymentMethod || (payAt ? 'counter' : undefined), experienceId: hold.experienceId, experienceNameSnapshot: hold.experienceNameSnapshot, playerCount: hold.playerCount || 1, pricePerHourPerPersonPaise: hold.pricePerHourPerPersonPaise, subtotalPaise: hasQuote ? hold.subtotalPaise : Math.round(priced.subtotal * 100), discountPaise: Math.round(discount * 100), totalPaise: hasQuote ? hold.totalPaise : Math.round((priced.subtotal - discount) * 100), idempotencyKey: opts.idempotencyKey || undefined, subtotal: priced.subtotal, tax: 0, discount, total: priced.subtotal - discount, couponCode: coupon?.code, paymentStatus: isUpi ? 'upi_pending' : (payAt ? 'pay_at_parlor' : 'pending'), status: payAt ? 'confirmed' : 'pending', qrToken: (0, tokens_1.qrToken)() });
     hold.status = 'converted';
     await hold.save();
     if (coupon) {
@@ -60,6 +96,6 @@ async function cancelBooking(userId, id, reason = '') { const b = await models_1
     throw Object.assign(new Error('Cannot cancel this booking'), { status: 400 }); const parlor = await models_1.Parlor.findById(b.parlorId); const start = new Date(`${b.date}T${b.start}:00`); const hrs = (start.getTime() - Date.now()) / 3600000; const fee = hrs >= (parlor?.cancelFreeHours ?? 2) ? 0 : Math.round(b.total * 0.5); const refund = b.paymentStatus === 'paid' ? b.total - fee : 0; b.status = 'cancelled'; b.cancel = { reason, fee, refundAmount: refund, refundStatus: b.paymentStatus === 'paid' ? 'refund_pending' : 'not_eligible', at: new Date() }; await b.save(); return b; }
 async function reschedule(userId, id, date, start, stationId) { const b = await models_1.Booking.findOne({ _id: id, userId }); if (!b)
     throw Object.assign(new Error('Booking not found'), { status: 404 }); if (!['confirmed', 'pending'].includes(b.status))
-    throw Object.assign(new Error('Reschedule not allowed'), { status: 400 }); const sMin = (0, time_1.toMinutes)(start), eMin = sMin + b.durationHours * 60; const stId = stationId || String(b.stationId); if (!(await (0, availability_service_1.isFree)(stId, date, sMin, eMin, String(b._id))))
+    throw Object.assign(new Error('Reschedule not allowed'), { status: 400 }); const sMin = (0, time_1.toMinutes)(start), eMin = sMin + b.durationHours * 60; const stId = stationId || String(b.stationId); if (!(await (0, availability_service_2.isFree)(stId, date, sMin, eMin, String(b._id))))
     throw Object.assign(new Error('New slot unavailable'), { status: 409, code: 'SLOT_TAKEN' }); b.rescheduleHistory.push({ fromDate: b.date, toDate: date, fromStart: b.start, toStart: start, at: new Date() }); b.date = date; b.start = start; b.end = fmt(eMin); b.startMin = sMin; b.endMin = eMin; b.stationId = stId; await b.save(); return b; }
 function verifyRazorpaySignature(orderId, paymentId, signature, secret) { const body = orderId + '|' + paymentId; const exp = crypto_1.default.createHmac('sha256', secret).update(body).digest('hex'); return crypto_1.default.timingSafeEqual(Buffer.from(exp), Buffer.from(signature)); }

@@ -1,9 +1,25 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.EXPERIENCE_RATES = void 0;
 exports.applyCoupon = applyCoupon;
 exports.priceFor = priceFor;
+exports.quotePaise = quotePaise;
 function applyCoupon(subtotal, c) { if (!c)
     return { discount: 0, total: subtotal, valid: true }; if (subtotal < c.minAmount)
     return { discount: 0, total: subtotal, valid: false, reason: 'Minimum booking amount not reached' }; let d = c.type === 'percent' ? Math.floor(subtotal * c.value / 100) : c.value; if (c.maxDiscount)
     d = Math.min(d, c.maxDiscount); d = Math.min(d, subtotal); return { discount: d, total: subtotal - d, valid: true }; }
 function priceFor(hours, perHour, taxRate = 0) { const subtotal = Math.round(hours * perHour); const tax = Math.round(subtotal * taxRate); return { subtotal, tax, total: subtotal + tax }; }
+// ASTRANOVA per-person pricing (paise-exact, server is source of truth).
+function quotePaise(ratePerHourPerPersonPaise, hours, playerCount, coupon) {
+    const subtotalPaise = Math.round(ratePerHourPerPersonPaise * hours * playerCount);
+    let discountPaise = 0;
+    if (coupon) {
+        const r = applyCoupon(subtotalPaise / 100, coupon);
+        if (!r.valid)
+            return { valid: false, reason: r.reason, subtotalPaise, discountPaise: 0, totalPaise: subtotalPaise };
+        discountPaise = Math.round(r.discount * 100);
+    }
+    const totalPaise = Math.max(0, subtotalPaise - discountPaise);
+    return { valid: true, subtotalPaise, discountPaise, totalPaise };
+}
+exports.EXPERIENCE_RATES = { ps4: 7000, ps5: 12000, gta6: 20000, 'steering-wheel': 15000 };

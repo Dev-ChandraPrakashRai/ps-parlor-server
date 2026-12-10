@@ -15,3 +15,11 @@ const crypto_1 = __importDefault(require("crypto"));
 const availability_service_1 = require("../src/services/availability.service");
 (0, vitest_1.describe)('double-booking lock', () => { (0, vitest_1.it)('serialises simultaneous attempts — only first wins', async () => { let taken = false; const attempt = () => (0, availability_service_1.withLock)('st:test:2026-11-25', async () => { if (taken)
     throw new Error('SLOT_TAKEN'); taken = true; await new Promise(r => setTimeout(r, 20)); return 'ok'; }); const results = await Promise.allSettled([attempt(), attempt()]); (0, vitest_1.expect)(results.filter(r => r.status === 'fulfilled')).toHaveLength(1); (0, vitest_1.expect)(results.filter(r => r.status === 'rejected')).toHaveLength(1); }); });
+const pricing_2 = require("../src/utils/pricing");
+(0, vitest_1.describe)('ASTRANOVA per-person pricing', () => {
+    (0, vitest_1.it)('PS4 70x2x2=280', () => { (0, vitest_1.expect)((0, pricing_2.quotePaise)(pricing_2.EXPERIENCE_RATES.ps4, 2, 2).totalPaise).toBe(28000); });
+    (0, vitest_1.it)('PS5 120x2x2=480', () => { (0, vitest_1.expect)((0, pricing_2.quotePaise)(pricing_2.EXPERIENCE_RATES.ps5, 2, 2).totalPaise).toBe(48000); });
+    (0, vitest_1.it)('GTA6 200x1x2=400', () => { (0, vitest_1.expect)((0, pricing_2.quotePaise)(pricing_2.EXPERIENCE_RATES.gta6, 1, 2).totalPaise).toBe(40000); });
+    (0, vitest_1.it)('Wheel 150x1x2=300', () => { (0, vitest_1.expect)((0, pricing_2.quotePaise)(pricing_2.EXPERIENCE_RATES['steering-wheel'], 1, 2).totalPaise).toBe(30000); });
+    (0, vitest_1.it)('WELCOME10 on 480 -> 432', () => { const q = (0, pricing_2.quotePaise)(pricing_2.EXPERIENCE_RATES.ps5, 2, 2, { type: 'percent', value: 10, minAmount: 100, maxDiscount: 100 }); (0, vitest_1.expect)(q.discountPaise).toBe(4800); (0, vitest_1.expect)(q.totalPaise).toBe(43200); });
+});

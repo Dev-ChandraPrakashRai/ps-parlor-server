@@ -1,1 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2563eb"/><stop offset="1" stop-color="#a855f7"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="#05070f"/><path d="M18 24h28c6 0 10 5 11 12l1 7c.4 4-4 6-7 4l-5-4H18l-5 4c-3 2-7.4 0-7-4l1-7c1-7 5-12 11-12z" fill="url(#g)"/><circle cx="44" cy="33" r="2.4" fill="#fff"/><circle cx="50" cy="39" r="2.4" fill="#fff"/><path d="M20 31v10M15 36h10" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
+  <defs>
+    <linearGradient id="m" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/><stop offset=".45" stop-color="#8B5CF6"/><stop offset="1" stop-color="#2563FF"/>
+    </linearGradient>
+    <linearGradient id="o" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#C026FF"/><stop offset=".6" stop-color="#6366F1"/><stop offset="1" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect width="800" height="800" rx="170" fill="#05060D"/>
+  <path d="M400 90 L190 640 L330 640 L400 350 L470 640 L610 640 Z" fill="url(#m)"/>
+  <polygon points="400,330 335,520 400,478 465,520" fill="#05060D"/>
+  <path d="M110 470 C250 580 580 550 705 300" fill="none" stroke="url(#o)" stroke-width="26" stroke-linecap="round"/>
+  <path d="M400 300 L414 344 L460 358 L414 372 L400 416 L386 372 L340 358 L386 344 Z" fill="#E9D5FF"/>
+</svg>

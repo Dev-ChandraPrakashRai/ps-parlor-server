@@ -52,7 +52,7 @@ else {
 const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 exports.api.get('/config/public', async (_req, res, next) => { try {
     const p = await models_1.Parlor.findOne();
-    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'PlayStation Gaming Parlor', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass) });
+    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'ASTRANOVA — Gaming & Cafe', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass) });
 }
 catch (e) {
     next(e);
@@ -65,7 +65,7 @@ exports.api.post('/auth/email-otp/request', async (req, res, next) => { try {
     await models_1.Otp.create({ email, codeHash: await bcryptjs_1.default.hash(code, 10), expiresAt: new Date(Date.now() + 10 * 60000), purpose: 'email-login' });
     const nodemailer = require('nodemailer');
     const t = nodemailer.createTransport({ service: 'gmail', auth: { user: env_1.env.smtpUser, pass: env_1.env.smtpPass } });
-    await t.sendMail({ from: `"GamerParlor" <${env_1.env.smtpUser}>`, to: email, subject: 'Your GamerParlor login OTP', text: `Your OTP is ${code}. It is valid for 10 minutes. Do not share it.` });
+    await t.sendMail({ from: `"ASTRANOVA" <${env_1.env.smtpUser}>`, to: email, subject: 'Your ASTRANOVA login OTP', text: `Your OTP is ${code}. It is valid for 10 minutes. Do not share it.` });
     ok(res, { sent: true, expiresInSec: 600 });
 }
 catch (e) {
@@ -189,6 +189,19 @@ exports.api.get('/consoles', async (_req, res, next) => { try {
 catch (e) {
     next(e);
 } });
+exports.api.get('/experiences', async (_req, res, next) => { try {
+    const rows = await models_1.GamingExperience.find({ isActive: true }).sort({ sortOrder: 1 });
+    ok(res, rows.map(e => ({ ...e.toObject(), ratePerPersonPerHour: e.pricePerHourPerPersonPaise / 100, bookable: e.status === 'active' })));
+}
+catch (e) {
+    next(e);
+} });
+exports.api.post('/bookings/quote', auth_1.requireAuth, async (req, res, next) => { try {
+    ok(res, await (0, booking_service_1.quoteBooking)(req.user.id, req.body || {}));
+}
+catch (e) {
+    next(e);
+} });
 exports.api.get('/games', async (req, res, next) => { try {
     const q = { status: 'active' };
     if (req.query.q)
@@ -221,29 +234,60 @@ exports.api.get('/availability', auth_1.requireAuth, async (req, res, next) => {
 catch (e) {
     next(e);
 } });
-exports.api.get('/availability/stations', auth_1.requireAuth, async (req, res, next) => { try {
-    const { parlorId, date, start, end } = req.query;
-    const sts = await models_1.GamingStation.find({ parlorId, status: 'active' }).populate('consoleTypeId');
-    const out = [];
-    for (const s of sts) {
-        const slots = await (0, availability_service_1.slotsFor)(parlorId, String(s._id), date);
-        const free = slots.filter(x => x.startMin >= (0, time_1.toMinutes)(String(start)) && x.endMin <= (0, time_1.toMinutes)(String(end))).every(x => x.available);
-        out.push({ station: s, available: free && !s.maintenance });
+exports.api.get('/availability/stations', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const { parlorId, date, start, end, experienceId, experienceSlug, playerCount, gameIds } = req.query;
+        let exp = null;
+        const ref = experienceSlug || experienceId;
+        if (ref) {
+            exp = await models_1.GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(String(ref)) ? { _id: ref } : { slug: ref });
+            if (!exp)
+                return res.status(404).json({ error: 'EXPERIENCE_NOT_FOUND' });
+        }
+        const players = Math.max(1, Math.floor(+playerCount || 1));
+        const wantedGames = gameIds ? String(gameIds).split(',').filter(Boolean) : [];
+        const sts = await models_1.GamingStation.find({ parlorId, status: 'active' }).populate('consoleTypeId');
+        const out = [];
+        for (const s of sts) {
+            let compatible = true;
+            if (exp) {
+                const ids = (exp.compatibleStationIds || []).map(String);
+                if (ids.length && !ids.includes(String(s._id)))
+                    compatible = false;
+                if (players > Math.min(exp.maxPlayers || 4, s.capacity || 4))
+                    compatible = false;
+                if (wantedGames.length && (exp.compatibleGameIds || []).length) {
+                    const okIds = new Set((exp.compatibleGameIds || []).map(String));
+                    if (wantedGames.some(id => !okIds.has(id)))
+                        compatible = false;
+                }
+            }
+            const slots = await (0, availability_service_1.slotsFor)(parlorId, String(s._id), date);
+            const free = slots.filter(x => x.startMin >= (0, time_1.toMinutes)(String(start)) && x.endMin <= (0, time_1.toMinutes)(String(end))).every(x => x.available);
+            out.push({ station: s, available: compatible && free && !s.maintenance, compatible });
+        }
+        ok(res, out);
     }
-    ok(res, out);
-}
-catch (e) {
-    next(e);
-} });
-exports.api.post('/availability/hold', auth_1.requireAuth, async (req, res, next) => { try {
-    const { stationId, date, start, end } = req.body;
-    const hold = await (0, availability_service_1.createHold)(req.user.id, stationId, date, (0, time_1.toMinutes)(start), (0, time_1.toMinutes)(end), env_1.env.holdMinutes);
-    req.app.get('io')?.emit('hold:created', { stationId, date });
-    ok(res, hold);
-}
-catch (e) {
-    next(e);
-} });
+    catch (e) {
+        next(e);
+    }
+});
+exports.api.post('/availability/hold', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const { stationId, date, start, end, experienceId, experienceSlug, playerCount, gameIds, couponCode } = req.body || {};
+        const hours = ((0, time_1.toMinutes)(end) - (0, time_1.toMinutes)(start)) / 60;
+        let quote = null;
+        if (experienceId || experienceSlug) {
+            quote = await (0, booking_service_1.quoteBooking)(req.user.id, { experienceId, experienceSlug, durationHours: hours, playerCount: playerCount || 1, couponCode });
+        }
+        const hold = await (0, availability_service_1.createHold)(req.user.id, stationId, date, (0, time_1.toMinutes)(start), (0, time_1.toMinutes)(end), env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: playerCount || 1, gameIds: gameIds || [], quote, couponCode: quote?.couponCode || undefined });
+        req.app.get('io')?.emit('hold:created', { stationId, date });
+        ok(res, { ...hold.toObject(), quote });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.api.delete('/availability/hold/:id', auth_1.requireAuth, async (req, res, next) => { try {
     await models_1.BookingHold.updateOne({ _id: req.params.id, userId: req.user.id }, { $set: { status: 'released' } });
     ok(res, { released: true });
@@ -267,13 +311,13 @@ catch (e) {
     next(e);
 } });
 exports.api.get('/bookings', auth_1.requireAuth, async (req, res, next) => { try {
-    ok(res, await models_1.Booking.find({ userId: req.user.id }).sort({ createdAt: -1 }).populate('stationId parlorId'));
+    ok(res, await models_1.Booking.find({ userId: req.user.id }).sort({ createdAt: -1 }).populate('stationId parlorId gameIds consoleTypeId'));
 }
 catch (e) {
     next(e);
 } });
 exports.api.get('/bookings/:id', auth_1.requireAuth, async (req, res, next) => { try {
-    const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id }).populate('stationId parlorId');
+    const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id }).populate('stationId parlorId gameIds consoleTypeId');
     if (!b)
         return res.status(404).json({ error: 'NOT_FOUND' });
     const qr = await qrcode_1.default.toDataURL(b.qrToken);

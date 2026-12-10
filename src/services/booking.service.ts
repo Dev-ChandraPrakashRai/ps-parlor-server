@@ -1,13 +1,33 @@
-import crypto from 'crypto'; import {Booking,BookingHold,ConsoleType,Coupon,GamingStation,Parlor} from '../models'; import {applyCoupon,priceFor} from '../utils/pricing'; import {bookingCode,qrToken} from '../utils/tokens'; import {isFree} from './availability.service'; import {toMinutes} from '../utils/time';
+import crypto from 'crypto'; import {Booking,BookingHold,ConsoleType,Coupon,GamingStation,Parlor} from '../models'; import {applyCoupon,priceFor,quotePaise} from '../utils/pricing'; import {resolveExperience} from './availability.service'; import {bookingCode,qrToken} from '../utils/tokens'; import {isFree} from './availability.service'; import {toMinutes} from '../utils/time';
 export async function validateCoupon(code:string,userId:string,subtotal:number){ const c:any=await Coupon.findOne({code:code.toUpperCase(),active:true}); if(!c) return {valid:false,reason:'Invalid coupon'}; const now=new Date(); if(c.startsAt&&now<c.startsAt) return {valid:false,reason:'Coupon not started'}; if(c.endsAt&&now>c.endsAt) return {valid:false,reason:'Coupon expired'}; if(c.totalLimit&&c.usedCount>=c.totalLimit) return {valid:false,reason:'Coupon usage limit reached'}; const used=c.usedBy.filter((u:any)=>String(u)===userId).length; if(used>=(c.perUserLimit||1)) return {valid:false,reason:'You have already used this coupon'}; const r=applyCoupon(subtotal,c); return {...r,coupon:c}; }
-export async function createBookingFromHold(userId:string,holdId:string,opts:{gameIds?:string[];couponCode?:string;payAtParlor?:boolean;paymentMethod?:string;source?:string}){
+export async function quoteBooking(userId:string,opts:{experienceId?:string;experienceSlug?:string;durationHours:number;playerCount:number;couponCode?:string}){
+ const exp=await resolveExperience(opts.experienceSlug||opts.experienceId);
+ if(!exp) throw Object.assign(new Error('Experience required'),{status:400,code:'EXPERIENCE_REQUIRED'});
+ const hours=+opts.durationHours||0; const players=Math.floor(+opts.playerCount||0);
+ if(![1,2,3].includes(hours)) throw Object.assign(new Error('Duration 1, 2 ya 3 hours hona chahiye'),{status:400,code:'DURATION_INVALID'});
+ if(players<(exp.minPlayers||1)||players>(exp.maxPlayers||4)) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${exp.maxPlayers||4} ke beech hone chahiye`),{status:400,code:'PLAYER_COUNT_INVALID'});
+ let coupon:any=null;
+ if(opts.couponCode){ const subtotalRupees=exp.pricePerHourPerPersonPaise*hours*players/100; const v:any=await validateCoupon(opts.couponCode,userId,subtotalRupees); if(!v.valid) throw Object.assign(new Error(v.reason),{status:400,code:'COUPON_INVALID'}); coupon=v.coupon; }
+ const q=quotePaise(exp.pricePerHourPerPersonPaise,hours,players,coupon);
+ if(!q.valid) throw Object.assign(new Error(q.reason),{status:400,code:'COUPON_INVALID'});
+ return {experienceId:String(exp._id),experienceSlug:exp.slug,experienceName:exp.name,pricePerHourPerPersonPaise:exp.pricePerHourPerPersonPaise,ratePerPersonPerHour:exp.pricePerHourPerPersonPaise/100,durationHours:hours,playerCount:players,subtotalPaise:q.subtotalPaise,discountPaise:q.discountPaise,totalPaise:q.totalPaise,subtotal:q.subtotalPaise/100,discount:q.discountPaise/100,total:q.totalPaise/100,couponCode:coupon?.code||null};
+}
+export async function createBookingFromHold(userId:string,holdId:string,opts:{gameIds?:string[];couponCode?:string;payAtParlor?:boolean;paymentMethod?:string;source?:string;idempotencyKey?:string}){
+ if(opts.idempotencyKey){ const existing:any=await Booking.findOne({idempotencyKey:opts.idempotencyKey,userId}); if(existing) return existing; }
  const hold:any=await BookingHold.findOne({_id:holdId,userId,status:'active'}); if(!hold) throw Object.assign(new Error('Hold not found or expired'),{status:409,code:'HOLD_EXPIRED'});
  if(hold.expiresAt<new Date()){ hold.status='expired'; await hold.save(); throw Object.assign(new Error('Hold expired'),{status:409,code:'HOLD_EXPIRED'}); }
- const st:any=await GamingStation.findById(hold.stationId); const ct:any=await ConsoleType.findById(st.consoleTypeId); const hours=(hold.endMin-hold.startMin)/60; const priced=priceFor(hours,ct.pricePerHour,0);
- let discount=0,coupon:any=null; if(opts.couponCode){ const v:any=await validateCoupon(opts.couponCode,userId,priced.subtotal); if(!v.valid) throw Object.assign(new Error(v.reason),{status:400,code:'COUPON_INVALID'}); discount=v.discount||0; coupon=v.coupon; }
+ const st:any=await GamingStation.findById(hold.stationId); const ct:any=await ConsoleType.findById(st.consoleTypeId); const hours=(hold.endMin-hold.startMin)/60;
+ // ASTRANOVA holds carry an immutable per-person quote snapshot; the booking
+ // is priced from that snapshot, never re-priced. Legacy/walk-in holds fall
+ // back to console per-hour pricing.
+ const hasQuote=hold.totalPaise!=null&&hold.subtotalPaise!=null;
+ const priced=hasQuote?{subtotal:hold.subtotalPaise/100,tax:0,total:hold.totalPaise/100}:priceFor(hours,ct.pricePerHour,0);
+ let discount=hasQuote?(hold.discountPaise||0)/100:0,coupon:any=null;
+ const couponCode=opts.couponCode||hold.couponCode;
+ if(couponCode){ const v:any=await validateCoupon(couponCode,userId,priced.subtotal); if(!v.valid) throw Object.assign(new Error(v.reason),{status:400,code:'COUPON_INVALID'}); if(!hasQuote) discount=v.discount||0; coupon=v.coupon; }
  const parlor:any=await Parlor.findById(hold.parlorId); const payAt=!!opts.payAtParlor&&parlor.payAtParlor;
  const isUpi=opts.paymentMethod==='upi';
- const bk=await Booking.create({code:bookingCode(),userId,parlorId:hold.parlorId,stationId:hold.stationId,consoleTypeId:ct._id,date:hold.date,start:fmt(hold.startMin),end:fmt(hold.endMin),startMin:hold.startMin,endMin:hold.endMin,durationHours:hours,gameIds:opts.gameIds||[],source:opts.source||'app',paymentMethod:opts.paymentMethod||(payAt?'counter':undefined),subtotal:priced.subtotal,tax:0,discount,total:priced.subtotal-discount,couponCode:coupon?.code,paymentStatus:isUpi?'upi_pending':(payAt?'pay_at_parlor':'pending'),status:payAt?'confirmed':'pending',qrToken:qrToken()});
+ const bk=await Booking.create({code:bookingCode(),userId,parlorId:hold.parlorId,stationId:hold.stationId,consoleTypeId:ct._id,date:hold.date,start:fmt(hold.startMin),end:fmt(hold.endMin),startMin:hold.startMin,endMin:hold.endMin,durationHours:hours,gameIds:opts.gameIds||[],source:opts.source||'app',paymentMethod:opts.paymentMethod||(payAt?'counter':undefined),experienceId:hold.experienceId,experienceNameSnapshot:hold.experienceNameSnapshot,playerCount:hold.playerCount||1,pricePerHourPerPersonPaise:hold.pricePerHourPerPersonPaise,subtotalPaise:hasQuote?hold.subtotalPaise:Math.round(priced.subtotal*100),discountPaise:Math.round(discount*100),totalPaise:hasQuote?hold.totalPaise:Math.round((priced.subtotal-discount)*100),idempotencyKey:opts.idempotencyKey||undefined,subtotal:priced.subtotal,tax:0,discount,total:priced.subtotal-discount,couponCode:coupon?.code,paymentStatus:isUpi?'upi_pending':(payAt?'pay_at_parlor':'pending'),status:payAt?'confirmed':'pending',qrToken:qrToken()});
  hold.status='converted'; await hold.save(); if(coupon){ coupon.usedCount++; coupon.usedBy.push(userId); await coupon.save(); } return bk;
 }
 const fmt=(m:number)=>`${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`;

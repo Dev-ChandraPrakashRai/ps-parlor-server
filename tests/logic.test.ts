@@ -5,3 +5,11 @@ describe('razorpay signature',()=>{ it('verifies real HMAC and rejects fake',()=
 // Concurrency contract: the withLock serialiser in availability.service guarantees only one createHold wins per station+date. Tested here at the lock level without a DB.
 import {withLock} from '../src/services/availability.service';
 describe('double-booking lock',()=>{ it('serialises simultaneous attempts — only first wins',async()=>{ let taken=false; const attempt=()=>withLock('st:test:2026-11-25',async()=>{ if(taken) throw new Error('SLOT_TAKEN'); taken=true; await new Promise(r=>setTimeout(r,20)); return 'ok'; }); const results=await Promise.allSettled([attempt(),attempt()]); expect(results.filter(r=>r.status==='fulfilled')).toHaveLength(1); expect(results.filter(r=>r.status==='rejected')).toHaveLength(1); }); });
+import {quotePaise,EXPERIENCE_RATES} from '../src/utils/pricing';
+describe('ASTRANOVA per-person pricing',()=>{
+  it('PS4 70x2x2=280',()=>{expect(quotePaise(EXPERIENCE_RATES.ps4,2,2).totalPaise).toBe(28000)});
+  it('PS5 120x2x2=480',()=>{expect(quotePaise(EXPERIENCE_RATES.ps5,2,2).totalPaise).toBe(48000)});
+  it('GTA6 200x1x2=400',()=>{expect(quotePaise(EXPERIENCE_RATES.gta6,1,2).totalPaise).toBe(40000)});
+  it('Wheel 150x1x2=300',()=>{expect(quotePaise(EXPERIENCE_RATES['steering-wheel'],1,2).totalPaise).toBe(30000)});
+  it('WELCOME10 on 480 -> 432',()=>{const q=quotePaise(EXPERIENCE_RATES.ps5,2,2,{type:'percent',value:10,minAmount:100,maxDiscount:100}); expect(q.discountPaise).toBe(4800); expect(q.totalPaise).toBe(43200)});
+});

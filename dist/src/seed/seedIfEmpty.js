@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.seedIfEmpty = seedIfEmpty;
+exports.ensureAstranova = ensureAstranova;
 const bcryptjs_1 = __importDefault(require("bcryptjs"));
 const models_1 = require("../models");
 // Idempotent first-boot seed: fills an empty database with the launch data.
@@ -17,17 +18,53 @@ async function seedIfEmpty() {
         console.log('Demo user created (demo@psparlor.in / Demo@123)');
     }
     const existing = await models_1.Parlor.countDocuments();
-    if (existing > 0)
+    if (existing > 0) {
+        await ensureAstranova();
         return;
+    }
     console.log('Empty database — seeding launch data…');
-    const parlor = await models_1.Parlor.create({ name: 'PlayStation Gaming Parlor', description: 'Premium PS5 & PS4 lounge — 4K TVs, premium controllers, AC gaming zones.', images: ['https://images.unsplash.com/photo-1606813907291-d86efa9b94db?w=1200'], address: 'MG Road, Bengaluru', city: 'Bengaluru', lat: 12.9756, lng: 77.6066, phone: '', openTime: '10:00', closeTime: '23:00', facilities: ['AC', 'Comfortable seating', 'Gaming headset', 'High-speed internet', 'Snacks', 'Private gaming rooms'], rules: ['No outside food in gaming zone', 'Arrive 10 min early'], payAtParlor: true });
-    const ps5 = await models_1.ConsoleType.create({ name: 'PS5 Premium', slug: 'ps5', description: '4K • 120 FPS • Latest Games', pricePerHour: 150, features: ['4K TV', 'DualSense controller', 'Latest games'] });
-    const ps4 = await models_1.ConsoleType.create({ name: 'PS4 Classic', slug: 'ps4', description: 'Full HD • Great Games Collection', pricePerHour: 100, features: ['FHD TV', 'Classic library'] });
+    const parlor = await models_1.Parlor.create({ name: 'ASTRANOVA — Gaming & Cafe', description: 'PS5 & PS4 gaming cafe — 4K TVs, premium controllers, steering-wheel racing and cafe vibes.', images: ['https://images.unsplash.com/photo-1606813907291-d86efa9b94db?w=1200'], address: 'MG Road, Bengaluru', city: 'Bengaluru', lat: 12.9756, lng: 77.6066, phone: '', openTime: '10:00', closeTime: '23:00', facilities: ['AC', 'Comfortable seating', 'Gaming headset', 'High-speed internet', 'Snacks', 'Private gaming rooms'], rules: ['No outside food in gaming zone', 'Arrive 10 min early'], payAtParlor: true });
+    const ps5 = await models_1.ConsoleType.create({ name: 'PS5 Premium', slug: 'ps5', description: '4K • 120 FPS • Latest Games', pricePerHour: 120, features: ['4K TV', 'DualSense controller', 'Latest games'] });
+    const ps4 = await models_1.ConsoleType.create({ name: 'PS4 Classic', slug: 'ps4', description: 'Full HD • Great Games Collection', pricePerHour: 70, features: ['FHD TV', 'Classic library'] });
     for (let i = 1; i <= 4; i++)
         await models_1.GamingStation.create({ parlorId: parlor._id, name: `Station ${i}`, consoleTypeId: i <= 3 ? ps5._id : ps4._id, displaySpec: i <= 3 ? 'PS5 • 4K TV' : 'PS4 • FHD TV', features: ['Premium Controller'] });
     const games = [['FC 26', 'Sports', 'ps5', '/games/fc-26.jpg'], ['Spider-Man 2', 'Action', 'ps5', '/games/spider-man-2.jpg'], ['God of War Ragnarök', 'Action', 'ps5', '/games/god-of-war-ragnarok.jpg'], ['Mortal Kombat', 'Fighting', 'ps5', '/games/mortal-kombat.jpg'], ['GTA V', 'Open World', 'ps4', '/games/gta-v.jpg'], ['Call of Duty', 'Shooter', 'ps5', '/games/call-of-duty.jpg'], ['Tekken 8', 'Fighting', 'ps5', '/games/tekken-8.jpg'], ['WWE 2K', 'Sports', 'ps4', '/games/wwe-2k.jpg']];
     for (const [title, genre, slug, cover] of games)
         await models_1.Game.create({ title, genre, consoleSlugs: [slug], description: `${title} — available at the parlor.`, multiplayer: '1-2 players', featured: true, cover });
     await models_1.Coupon.create({ code: 'WELCOME10', type: 'percent', value: 10, minAmount: 100, maxDiscount: 100, endsAt: new Date(Date.now() + 90 * 86400000), title: '10% off', description: '10% off up to ₹100' });
+    await ensureAstranova();
     console.log('Seed complete, parlor', parlor._id.toString());
+}
+// Idempotent ASTRANOVA migration: runs on every boot so an existing
+// database (old ATOM/PlayStation branding + per-station pricing) picks up
+// the new brand, per-person rates and the four gaming experiences.
+async function ensureAstranova() {
+    const parlor = await models_1.Parlor.findOne();
+    if (parlor && /playstation gaming parlor|^atom/i.test(parlor.name || '')) {
+        parlor.name = 'ASTRANOVA — Gaming & Cafe';
+        await parlor.save();
+    }
+    // Console display rates follow the new per-person rates (only when they
+    // still hold the superseded launch values, never overriding owner edits).
+    await models_1.ConsoleType.updateOne({ slug: 'ps5', pricePerHour: 150 }, { $set: { pricePerHour: 120 } });
+    await models_1.ConsoleType.updateOne({ slug: 'ps4', pricePerHour: 100 }, { $set: { pricePerHour: 70 } });
+    const stations = await models_1.GamingStation.find({ status: 'active' }).populate('consoleTypeId');
+    const games = await models_1.Game.find({});
+    const slugOf = (st) => st.consoleTypeId?.slug || '';
+    const stBy = (slug) => stations.filter(st => slugOf(st) === slug).map(st => st._id);
+    const gmBy = (slug) => games.filter(g => g.status === 'active' && (g.consoleSlugs || []).includes(slug)).map(g => g._id);
+    const racing = games.filter(g => g.status === 'active' && /racing/i.test(g.genre || '')).map(g => g._id);
+    // GTA VI exists only as a Coming Soon experience until the owner confirms.
+    if (!games.some(g => /gta\s*(vi|6)/i.test(g.title || ''))) {
+        await models_1.Game.create({ title: 'GTA VI', genre: 'Open World', consoleSlugs: ['ps5'], description: 'GTA VI — coming soon at ASTRANOVA.', multiplayer: '1-2 players', minPlayers: 1, maxPlayers: 2, featured: true, status: 'coming_soon', cover: '/games/gta-v.jpg' });
+    }
+    const defs = [
+        { slug: 'ps4', name: 'PS4', description: 'Full HD gaming, classic library', pricePerHourPerPersonPaise: 7000, compatibleStationIds: stBy('ps4'), compatibleGameIds: gmBy('ps4'), minPlayers: 1, maxPlayers: 4, status: 'active', sortOrder: 1 },
+        { slug: 'ps5', name: 'PS5', description: '4K • 120 FPS • latest games', pricePerHourPerPersonPaise: 12000, compatibleStationIds: stBy('ps5'), compatibleGameIds: gmBy('ps5'), minPlayers: 1, maxPlayers: 4, status: 'active', sortOrder: 2 },
+        { slug: 'gta6', name: 'GTA 6 Special', description: 'GTA VI special session — coming soon', pricePerHourPerPersonPaise: 20000, compatibleStationIds: stBy('ps5'), compatibleGameIds: [], minPlayers: 1, maxPlayers: 2, status: 'coming_soon', sortOrder: 3 },
+        { slug: 'steering-wheel', name: 'Steering Wheel Racing', description: 'Racing rig with steering wheel', pricePerHourPerPersonPaise: 15000, compatibleStationIds: stBy('ps5'), compatibleGameIds: racing, minPlayers: 1, maxPlayers: 2, status: 'active', sortOrder: 4 },
+    ];
+    for (const d of defs) {
+        await models_1.GamingExperience.findOneAndUpdate({ slug: d.slug }, { $set: { ...d, isActive: true } }, { upsert: true, new: true });
+    }
 }
