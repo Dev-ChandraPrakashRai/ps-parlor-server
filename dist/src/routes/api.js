@@ -31,7 +31,75 @@ exports.api.post('/auth/register', async (req, res, next) => { try {
 catch (e) {
     next(e);
 } });
-const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, avatar: u.avatar, role: u.role });
+const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, age: u.age, avatar: u.avatar, role: u.role });
+// Placeholder phone for email/Google-only accounts (User.phone is required+unique).
+async function placeholderPhone(email) { let base = '9' + Array.from(crypto_1.default.createHash('md5').update(email.toLowerCase()).digest()).map(b => String(b % 10)).join('').slice(0, 9); let phone = base; let n = 0; while (await models_1.User.findOne({ phone })) {
+    n++;
+    phone = base.slice(0, 9) + String(n % 10);
+} return phone; }
+async function findOrCreateEmailUser(email, name, age, avatar) { let u = await models_1.User.findOne({ email }); if (!u) {
+    u = await models_1.User.create({ name: name || email.split('@')[0], phone: await placeholderPhone(email), email, age: age || undefined, avatar, passwordHash: await bcryptjs_1.default.hash(crypto_1.default.randomBytes(16).toString('hex'), 12), role: 'customer' });
+}
+else {
+    if (name && u.name !== name)
+        u.name = name;
+    if (age && !u.age)
+        u.age = age;
+    if (avatar && !u.avatar)
+        u.avatar = avatar;
+    await u.save();
+} return u; }
+const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
+exports.api.get('/config/public', async (_req, res, next) => { try {
+    const p = await models_1.Parlor.findOne();
+    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'PlayStation Gaming Parlor', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass) });
+}
+catch (e) {
+    next(e);
+} });
+exports.api.post('/auth/email-otp/request', async (req, res, next) => { try {
+    const email = zod_1.z.string().email().parse(req.body.email);
+    if (!env_1.env.smtpUser || !env_1.env.smtpPass)
+        return res.status(503).json({ error: 'CONFIG_MISSING', message: 'Email OTP is not configured on the server yet (needs a free Gmail App Password in SMTP_USER/SMTP_PASS). Use password login or Demo login to test.' });
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    await models_1.Otp.create({ email, codeHash: await bcryptjs_1.default.hash(code, 10), expiresAt: new Date(Date.now() + 10 * 60000), purpose: 'email-login' });
+    const nodemailer = require('nodemailer');
+    const t = nodemailer.createTransport({ service: 'gmail', auth: { user: env_1.env.smtpUser, pass: env_1.env.smtpPass } });
+    await t.sendMail({ from: `"GamerParlor" <${env_1.env.smtpUser}>`, to: email, subject: 'Your GamerParlor login OTP', text: `Your OTP is ${code}. It is valid for 10 minutes. Do not share it.` });
+    ok(res, { sent: true, expiresInSec: 600 });
+}
+catch (e) {
+    next(e);
+} });
+exports.api.post('/auth/email-otp/verify', async (req, res, next) => { try {
+    const email = zod_1.z.string().email().parse(req.body.email);
+    const o = await models_1.Otp.findOne({ email, purpose: 'email-login' }).sort({ createdAt: -1 });
+    if (!o || o.expiresAt < new Date() || !(await bcryptjs_1.default.compare(String(req.body.otp || ''), o.codeHash)))
+        return res.status(400).json({ error: 'OTP_INVALID', message: 'OTP is wrong or expired' });
+    await models_1.Otp.deleteMany({ email, purpose: 'email-login' });
+    const u = await findOrCreateEmailUser(email, req.body.name, req.body.age ? +req.body.age : undefined);
+    authOut(res, u);
+}
+catch (e) {
+    next(e);
+} });
+exports.api.post('/auth/google', async (req, res, next) => { try {
+    if (!env_1.env.googleClientId)
+        return res.status(503).json({ error: 'CONFIG_MISSING', message: 'Google login is not configured on the server yet (needs a free Google OAuth Client ID in GOOGLE_CLIENT_ID). Use Email OTP, password login or Demo login to test.' });
+    const r = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(String(req.body.idToken || ''))}`);
+    if (!r.ok)
+        return res.status(401).json({ error: 'GOOGLE_TOKEN_INVALID' });
+    const info = await r.json();
+    if (info.aud !== env_1.env.googleClientId)
+        return res.status(401).json({ error: 'GOOGLE_AUD_MISMATCH' });
+    if (!info.email || info.email_verified !== 'true')
+        return res.status(401).json({ error: 'GOOGLE_EMAIL_UNVERIFIED' });
+    const u = await findOrCreateEmailUser(info.email, info.name, req.body.age ? +req.body.age : undefined, info.picture);
+    authOut(res, u);
+}
+catch (e) {
+    next(e);
+} });
 exports.api.post('/auth/login', async (req, res, next) => { try {
     const { identifier, password } = req.body;
     const u = await models_1.User.findOne({ $or: [{ phone: identifier }, { email: identifier }] });
@@ -271,6 +339,29 @@ catch (e) {
 } });
 exports.api.post('/payments/webhook', async (req, res) => { const sig = req.headers['x-razorpay-signature']; const exp = crypto_1.default.createHmac('sha256', env_1.env.razorpayWebhook).update(JSON.stringify(req.body)).digest('hex'); if (env_1.env.razorpayWebhook && sig !== exp)
     return res.status(400).json({ error: 'WEBHOOK_INVALID' }); res.json({ received: true }); });
+exports.api.get('/payments/upi-details', async (_req, res, next) => { try {
+    const p = await models_1.Parlor.findOne();
+    if (!p?.upiId)
+        return res.status(503).json({ error: 'CONFIG_MISSING', message: 'UPI ID is not set yet. Admin can set it in Admin > Settings.' });
+    ok(res, { upiId: p.upiId, upiName: p.upiName || p.name, parlorName: p.name });
+}
+catch (e) {
+    next(e);
+} });
+exports.api.post('/bookings/:id/upi-paid', auth_1.requireAuth, async (req, res, next) => { try {
+    const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+    if (!b)
+        return res.status(404).json({ error: 'NOT_FOUND' });
+    if (b.paymentStatus !== 'upi_pending')
+        return res.status(400).json({ error: 'NOT_UPI_BOOKING' });
+    b.paymentMethod = 'upi';
+    await b.save();
+    await (0, notification_service_1.notify)(req.user.id, 'payment', 'UPI payment marked', 'You marked UPI payment for booking ' + b.code + '. The parlor will verify and confirm it.', String(b._id));
+    ok(res, b);
+}
+catch (e) {
+    next(e);
+} });
 exports.api.get('/payments/:id', auth_1.requireAuth, async (req, res, next) => { try {
     ok(res, await models_1.Payment.findById(req.params.id));
 }
@@ -305,7 +396,7 @@ catch (e) {
 } });
 exports.api.patch('/profile', auth_1.requireAuth, async (req, res, next) => { try {
     const u = await models_1.User.findById(req.user.id);
-    Object.assign(u, { name: req.body.name ?? u.name, email: req.body.email ?? u.email, avatar: req.body.avatar ?? u.avatar, pushToken: req.body.pushToken ?? u.pushToken });
+    Object.assign(u, { name: req.body.name ?? u.name, email: req.body.email ?? u.email, age: req.body.age != null ? +req.body.age : u.age, avatar: req.body.avatar ?? u.avatar, pushToken: req.body.pushToken ?? u.pushToken });
     await u.save();
     ok(res, safe(u));
 }

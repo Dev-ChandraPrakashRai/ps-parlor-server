@@ -43,7 +43,8 @@ async function createBookingFromHold(userId, holdId, opts) {
     }
     const parlor = await models_1.Parlor.findById(hold.parlorId);
     const payAt = !!opts.payAtParlor && parlor.payAtParlor;
-    const bk = await models_1.Booking.create({ code: (0, tokens_1.bookingCode)(), userId, parlorId: hold.parlorId, stationId: hold.stationId, consoleTypeId: ct._id, date: hold.date, start: fmt(hold.startMin), end: fmt(hold.endMin), startMin: hold.startMin, endMin: hold.endMin, durationHours: hours, gameIds: opts.gameIds || [], subtotal: priced.subtotal, tax: 0, discount, total: priced.subtotal - discount, couponCode: coupon?.code, paymentStatus: payAt ? 'pay_at_parlor' : 'pending', status: payAt ? 'confirmed' : 'pending', qrToken: (0, tokens_1.qrToken)() });
+    const isUpi = opts.paymentMethod === 'upi';
+    const bk = await models_1.Booking.create({ code: (0, tokens_1.bookingCode)(), userId, parlorId: hold.parlorId, stationId: hold.stationId, consoleTypeId: ct._id, date: hold.date, start: fmt(hold.startMin), end: fmt(hold.endMin), startMin: hold.startMin, endMin: hold.endMin, durationHours: hours, gameIds: opts.gameIds || [], source: opts.source || 'app', paymentMethod: opts.paymentMethod || (payAt ? 'counter' : undefined), subtotal: priced.subtotal, tax: 0, discount, total: priced.subtotal - discount, couponCode: coupon?.code, paymentStatus: isUpi ? 'upi_pending' : (payAt ? 'pay_at_parlor' : 'pending'), status: payAt ? 'confirmed' : 'pending', qrToken: (0, tokens_1.qrToken)() });
     hold.status = 'converted';
     await hold.save();
     if (coupon) {

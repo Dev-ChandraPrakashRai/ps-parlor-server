@@ -164,6 +164,25 @@ exports.admin.post('/bookings/:id/reschedule', async (req, res, next) => {
         next(e);
     }
 });
+exports.admin.post('/bookings/:id/mark-paid', async (req, res, next) => {
+    try {
+        const b = await findBookingDoc(req.params.id);
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        if (b.paymentStatus === 'paid')
+            return res.status(400).json({ error: 'ALREADY_PAID' });
+        b.paymentStatus = 'paid';
+        if (b.status === 'pending')
+            b.status = 'confirmed';
+        await b.save();
+        await models_1.Payment.create({ bookingId: b._id, userId: b.userId, provider: b.paymentMethod === 'upi' ? 'upi' : 'manual', method: b.paymentMethod === 'upi' ? 'UPI' : (req.body?.method || 'Cash'), amount: b.total, status: 'paid' });
+        await (0, notification_service_1.notify)(String(b.userId), 'payment', 'Payment confirmed', `Payment for booking ${b.code} is confirmed. Your slot is booked!`, String(b._id));
+        ok(res, await bookingDetail(req.params.id));
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.admin.post('/bookings/:id/complete', async (req, res, next) => {
     try {
         const b = await findBookingDoc(req.params.id);
@@ -493,7 +512,7 @@ exports.admin.put('/parlor', async (req, res, next) => {
         if (!p)
             return res.status(404).json({ error: 'NOT_FOUND' });
         const b = req.body || {};
-        for (const k of ['name', 'description', 'phone', 'address', 'city', 'lat', 'lng', 'images', 'facilities', 'rules', 'openTime', 'closeTime', 'payAtParlor', 'cancellationPolicy', 'cancelFreeHours', 'bookingHorizonDays', 'slotMinutes', 'status'])
+        for (const k of ['name', 'description', 'phone', 'address', 'city', 'lat', 'lng', 'images', 'facilities', 'rules', 'openTime', 'closeTime', 'payAtParlor', 'upiId', 'upiName', 'cancellationPolicy', 'cancelFreeHours', 'bookingHorizonDays', 'slotMinutes', 'status'])
             if (b[k] !== undefined)
                 p[k] = b[k];
         if (b.openTime && b.closeTime && (0, time_1.toMinutes)(b.openTime) >= (0, time_1.toMinutes)(b.closeTime))

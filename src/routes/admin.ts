@@ -96,6 +96,14 @@ admin.post('/bookings/:id/reschedule',async(req,res,next)=>{try{
   await reschedule(String(b.userId),String(b._id),date,startHHMM,stationId);
   ok(res,await bookingDetail(req.params.id));
 }catch(e){next(e)}});
+admin.post('/bookings/:id/mark-paid',async(req,res,next)=>{try{
+  const b:any=await findBookingDoc(req.params.id); if(!b) return res.status(404).json({error:'NOT_FOUND'});
+  if(b.paymentStatus==='paid') return res.status(400).json({error:'ALREADY_PAID'});
+  b.paymentStatus='paid'; if(b.status==='pending') b.status='confirmed'; await b.save();
+  await Payment.create({bookingId:b._id,userId:b.userId,provider:b.paymentMethod==='upi'?'upi':'manual',method:b.paymentMethod==='upi'?'UPI':(req.body?.method||'Cash'),amount:b.total,status:'paid'});
+  await notify(String(b.userId),'payment','Payment confirmed',`Payment for booking ${b.code} is confirmed. Your slot is booked!`,String(b._id));
+  ok(res,await bookingDetail(req.params.id));
+}catch(e){next(e)}});
 admin.post('/bookings/:id/complete',async(req,res,next)=>{try{
   const b:any=await findBookingDoc(req.params.id); if(!b) return res.status(404).json({error:'NOT_FOUND'});
   if(!['checked_in','confirmed'].includes(b.status)) return res.status(400).json({error:'CANNOT_COMPLETE',message:`Cannot complete a ${b.status} booking`});
@@ -228,7 +236,7 @@ admin.get('/parlor',async(_req,res,next)=>{try{ const p=await Parlor.findOne(); 
 admin.put('/parlor',async(req,res,next)=>{try{
   const p:any=await Parlor.findOne(); if(!p) return res.status(404).json({error:'NOT_FOUND'});
   const b=req.body||{};
-  for(const k of ['name','description','phone','address','city','lat','lng','images','facilities','rules','openTime','closeTime','payAtParlor','cancellationPolicy','cancelFreeHours','bookingHorizonDays','slotMinutes','status']) if(b[k]!==undefined) p[k]=b[k];
+  for(const k of ['name','description','phone','address','city','lat','lng','images','facilities','rules','openTime','closeTime','payAtParlor','upiId','upiName','cancellationPolicy','cancelFreeHours','bookingHorizonDays','slotMinutes','status']) if(b[k]!==undefined) p[k]=b[k];
   if(b.openTime&&b.closeTime&&toMinutes(b.openTime)>=toMinutes(b.closeTime)) return res.status(400).json({error:'INVALID_HOURS',message:'openTime must be before closeTime'});
   await p.save(); ok(res,p);
 }catch(e){next(e)}});
