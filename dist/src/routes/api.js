@@ -18,6 +18,8 @@ const availability_service_1 = require("../services/availability.service");
 const booking_service_1 = require("../services/booking.service");
 const notification_service_1 = require("../services/notification.service");
 const time_1 = require("../utils/time");
+const experience_service_1 = require("../services/experience.service");
+const experiences_1 = require("../config/experiences");
 exports.api = (0, express_1.Router)();
 const ok = (res, d) => res.json({ data: d });
 const reg = zod_1.z.object({ name: zod_1.z.string().min(2), phone: zod_1.z.string().regex(/^[6-9]\d{9}$/), email: zod_1.z.string().email().optional().or(zod_1.z.literal('')), password: zod_1.z.string().min(8) });
@@ -52,7 +54,7 @@ else {
 const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 exports.api.get('/config/public', async (_req, res, next) => { try {
     const p = await models_1.Parlor.findOne();
-    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'ASTRANOVA — Gaming & Cafe', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass) });
+    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass) });
 }
 catch (e) {
     next(e);
@@ -65,7 +67,7 @@ exports.api.post('/auth/email-otp/request', async (req, res, next) => { try {
     await models_1.Otp.create({ email, codeHash: await bcryptjs_1.default.hash(code, 10), expiresAt: new Date(Date.now() + 10 * 60000), purpose: 'email-login' });
     const nodemailer = require('nodemailer');
     const t = nodemailer.createTransport({ service: 'gmail', auth: { user: env_1.env.smtpUser, pass: env_1.env.smtpPass } });
-    await t.sendMail({ from: `"ASTRANOVA" <${env_1.env.smtpUser}>`, to: email, subject: 'Your ASTRANOVA login OTP', text: `Your OTP is ${code}. It is valid for 10 minutes. Do not share it.` });
+    await t.sendMail({ from: `"NOVYX" <${env_1.env.smtpUser}>`, to: email, subject: 'Your NOVYX login OTP', text: `Your OTP is ${code}. It is valid for 10 minutes. Do not share it.` });
     ok(res, { sent: true, expiresInSec: 600 });
 }
 catch (e) {
@@ -190,8 +192,7 @@ catch (e) {
     next(e);
 } });
 exports.api.get('/experiences', async (_req, res, next) => { try {
-    const rows = await models_1.GamingExperience.find({ isActive: true }).sort({ sortOrder: 1 });
-    ok(res, rows.map(e => ({ ...e.toObject(), ratePerPersonPerHour: e.pricePerHourPerPersonPaise / 100, bookable: e.status === 'active' })));
+    ok(res, await (0, experience_service_1.listExperiences)());
 }
 catch (e) {
     next(e);
@@ -241,7 +242,7 @@ async function availabilityQuery(q) {
     const ref = q.experienceSlug || q.experienceId;
     let exp = null;
     if (ref) {
-        exp = await models_1.GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(String(ref)) ? { _id: ref } : { slug: ref });
+        exp = await models_1.GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(String(ref)) ? { _id: ref } : { slug: (0, experiences_1.dbSlugFor)(String(ref)) });
         if (!exp)
             throw Object.assign(new Error('EXPERIENCE_NOT_FOUND'), { status: 404 });
     }
@@ -272,13 +273,18 @@ exports.api.get('/availability/day', auth_1.requireAuth, async (req, res, next) 
 });
 exports.api.post('/availability/hold', auth_1.requireAuth, async (req, res, next) => {
     try {
-        const { stationId, date, start, end, experienceId, experienceSlug, playerCount, gameIds, couponCode } = req.body || {};
+        const { stationId, date, start, end, experienceId, gameIds, couponCode } = req.body || {};
+        let { experienceSlug } = req.body || {};
+        const players = (0, experiences_1.validatePlayerCount)(req.body?.playerCount ?? 1);
         const hours = ((0, time_1.toMinutes)(end) - (0, time_1.toMinutes)(start)) / 60;
-        let quote = null;
-        if (experienceId || experienceSlug) {
-            quote = await (0, booking_service_1.quoteBooking)(req.user.id, { experienceId, experienceSlug, durationHours: hours, playerCount: playerCount || 1, couponCode });
+        // No experience chosen -> derive from the station's console (ps5/ps4) so
+        // pricing is always per-person: rate x hours x playerCount - coupon.
+        if (!experienceId && !experienceSlug) {
+            const st = await models_1.GamingStation.findById(stationId).populate('consoleTypeId');
+            experienceSlug = st?.consoleTypeId?.slug;
         }
-        const hold = await (0, availability_service_1.createHold)(req.user.id, stationId, date, (0, time_1.toMinutes)(start), (0, time_1.toMinutes)(end), env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: playerCount || 1, gameIds: gameIds || [], quote, couponCode: quote?.couponCode || undefined });
+        const quote = await (0, booking_service_1.quoteBooking)(req.user.id, { experienceId, experienceSlug, durationHours: hours, playerCount: players, couponCode });
+        const hold = await (0, availability_service_1.createHold)(req.user.id, stationId, date, (0, time_1.toMinutes)(start), (0, time_1.toMinutes)(end), env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: players, gameIds: gameIds || [], quote, couponCode: quote?.couponCode || undefined });
         req.app.get('io')?.emit('hold:created', { stationId, date });
         ok(res, { ...hold.toObject(), quote });
     }

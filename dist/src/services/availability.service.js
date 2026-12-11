@@ -12,6 +12,8 @@ exports.createHold = createHold;
 exports.expireHolds = expireHolds;
 const models_1 = require("../models");
 const time_1 = require("../utils/time");
+const experiences_1 = require("../config/experiences");
+const experience_service_1 = require("./experience.service");
 // In-memory lock serialises hold creation per station+date in a single process; with Mongo replica-set the same check runs inside a transaction (see createHold). Both together prevent double-booking.
 const locks = new Map();
 function withLock(key, fn) { const prev = locks.get(key) || Promise.resolve(); const run = prev.then(fn, fn); locks.set(key, run.catch(() => { })); return run; }
@@ -72,8 +74,7 @@ async function stationsAvailability(opts) {
         byStart[r.start] = sts.map((s) => {
             let compatible = true;
             if (exp) {
-                const ids = (exp.compatibleStationIds || []).map(String);
-                if (ids.length && !ids.includes(String(s._id)))
+                if (!(0, experience_service_1.stationSupportsExperience)(exp.slug, s))
                     compatible = false;
                 if (players > Math.min(exp.maxPlayers || 4, s.capacity || 4))
                     compatible = false;
@@ -93,26 +94,27 @@ async function stationsAvailability(opts) {
 async function resolveExperience(ref) {
     if (!ref)
         return null;
-    const exp = await models_1.GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(ref) ? { _id: ref } : { slug: ref });
+    const exp = await models_1.GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(ref) ? { _id: ref } : { slug: (0, experiences_1.dbSlugFor)(ref) });
     if (!exp || !exp.isActive)
         throw Object.assign(new Error('Experience not found'), { status: 404, code: 'EXPERIENCE_NOT_FOUND' });
-    if (exp.status === 'coming_soon')
-        throw Object.assign(new Error(exp.name + ' is coming soon — booking abhi start nahi hui'), { status: 409, code: 'EXPERIENCE_COMING_SOON' });
+    // GTA 6 Special stays Coming Soon / not bookable until the owner confirms.
     if (exp.status !== 'active')
-        throw Object.assign(new Error('Experience unavailable'), { status: 409, code: 'EXPERIENCE_UNAVAILABLE' });
+        throw Object.assign(new Error(exp.name + ' is coming soon — booking abhi start nahi hui'), { status: 422, code: 'EXPERIENCE_UNAVAILABLE' });
     return exp;
 }
 async function validateExperienceForStation(exp, stationId, playerCount, gameIds = []) {
-    const st = await models_1.GamingStation.findById(stationId);
+    const st = await models_1.GamingStation.findById(stationId).populate('consoleTypeId');
     if (!st || st.maintenance || st.status !== 'active')
         throw Object.assign(new Error('Station unavailable'), { status: 409, code: 'STATION_UNAVAILABLE' });
+    (0, experiences_1.validatePlayerCount)(playerCount);
     if (exp) {
-        const compat = (exp.compatibleStationIds || []).map(String);
-        if (compat.length && !compat.includes(String(stationId)))
-            throw Object.assign(new Error('Ye station is experience ke liye compatible nahi hai'), { status: 409, code: 'STATION_INCOMPATIBLE' });
+        // PS5 experience -> PS5 station, PS4 -> PS4 station, Steering Wheel ->
+        // PS5 station with the steering-wheel equipment flag (Station 1).
+        if (!(0, experience_service_1.stationSupportsExperience)(exp.slug, st))
+            throw Object.assign(new Error('Ye station is experience ke liye compatible nahi hai'), { status: 422, code: 'STATION_INCOMPATIBLE' });
         const maxP = Math.min(exp.maxPlayers || 4, st.capacity || 4);
         if (playerCount < (exp.minPlayers || 1) || playerCount > maxP)
-            throw Object.assign(new Error(`Players ${exp.minPlayers || 1}-${maxP} ke beech hone chahiye`), { status: 400, code: 'PLAYER_COUNT_INVALID' });
+            throw Object.assign(new Error(`Players ${exp.minPlayers || 1}-${maxP} ke beech hone chahiye`), { status: 422, code: 'PLAYER_COUNT_INVALID' });
         if (gameIds.length && (exp.compatibleGameIds || []).length) {
             const okIds = new Set((exp.compatibleGameIds || []).map(String));
             const bad = gameIds.filter(id => !okIds.has(String(id)));
@@ -135,11 +137,11 @@ async function createHold(userId, stationId, date, sMin, eMin, holdMinutes, opts
         if (!(await isFree(stationId, date, sMin, eMin)))
             throw Object.assign(new Error('Slot already reserved'), { status: 409, code: 'SLOT_TAKEN' });
         const exp = await resolveExperience(opts.experienceSlug || opts.experienceId);
-        const playerCount = Math.max(1, Math.floor(opts.playerCount || 1));
+        const playerCount = (0, experiences_1.validatePlayerCount)(opts.playerCount ?? 1);
         const st = await validateExperienceForStation(exp, stationId, playerCount, opts.gameIds || []);
         const q = opts.quote || {};
         const hold = await models_1.BookingHold.create({ userId, stationId, parlorId: st.parlorId, date, startMin: sMin, endMin: eMin, expiresAt: new Date(Date.now() + holdMinutes * 60000),
-            experienceId: exp?._id, experienceSlug: exp?.slug, experienceNameSnapshot: exp?.name, playerCount, gameIds: opts.gameIds || [],
+            experienceId: exp?._id, experienceSlug: exp ? (0, experiences_1.publicSlugFor)(exp.slug) : undefined, experienceName: exp?.name, experienceNameSnapshot: exp?.name, playerCount, gameIds: opts.gameIds || [],
             pricePerHourPerPersonPaise: exp?.pricePerHourPerPersonPaise, durationHours: (eMin - sMin) / 60,
             subtotalPaise: q.subtotalPaise, discountPaise: q.discountPaise || 0, totalPaise: q.totalPaise, couponCode: opts.couponCode });
         return hold;

@@ -13,6 +13,8 @@ const crypto_1 = __importDefault(require("crypto"));
 const models_1 = require("../models");
 const pricing_1 = require("../utils/pricing");
 const availability_service_1 = require("./availability.service");
+const experience_service_1 = require("./experience.service");
+const experiences_1 = require("../config/experiences");
 const tokens_1 = require("../utils/tokens");
 const availability_service_2 = require("./availability.service");
 const time_1 = require("../utils/time");
@@ -27,23 +29,25 @@ async function quoteBooking(userId, opts) {
     if (!exp)
         throw Object.assign(new Error('Experience required'), { status: 400, code: 'EXPERIENCE_REQUIRED' });
     const hours = +opts.durationHours || 0;
-    const players = Math.floor(+opts.playerCount || 0);
+    const players = (0, experiences_1.validatePlayerCount)(opts.playerCount ?? 1);
     if (![1, 2, 3].includes(hours))
         throw Object.assign(new Error('Duration 1, 2 ya 3 hours hona chahiye'), { status: 400, code: 'DURATION_INVALID' });
     if (players < (exp.minPlayers || 1) || players > (exp.maxPlayers || 4))
-        throw Object.assign(new Error(`Players ${exp.minPlayers || 1}-${exp.maxPlayers || 4} ke beech hone chahiye`), { status: 400, code: 'PLAYER_COUNT_INVALID' });
+        throw Object.assign(new Error(`Players ${exp.minPlayers || 1}-${exp.maxPlayers || 4} ke beech hone chahiye`), { status: 422, code: 'PLAYER_COUNT_INVALID' });
+    // Live rate: PS5/PS4 from console price, wheel/GTA6 from parlor rates.
+    const ratePaise = await (0, experience_service_1.ratePaiseFor)(exp.slug);
     let coupon = null;
     if (opts.couponCode) {
-        const subtotalRupees = exp.pricePerHourPerPersonPaise * hours * players / 100;
+        const subtotalRupees = ratePaise * hours * players / 100;
         const v = await validateCoupon(opts.couponCode, userId, subtotalRupees);
         if (!v.valid)
             throw Object.assign(new Error(v.reason), { status: 400, code: 'COUPON_INVALID' });
         coupon = v.coupon;
     }
-    const q = (0, pricing_1.quotePaise)(exp.pricePerHourPerPersonPaise, hours, players, coupon);
+    const q = (0, pricing_1.quotePaise)(ratePaise, hours, players, coupon);
     if (!q.valid)
         throw Object.assign(new Error(q.reason), { status: 400, code: 'COUPON_INVALID' });
-    return { experienceId: String(exp._id), experienceSlug: exp.slug, experienceName: exp.name, pricePerHourPerPersonPaise: exp.pricePerHourPerPersonPaise, ratePerPersonPerHour: exp.pricePerHourPerPersonPaise / 100, durationHours: hours, playerCount: players, subtotalPaise: q.subtotalPaise, discountPaise: q.discountPaise, totalPaise: q.totalPaise, subtotal: q.subtotalPaise / 100, discount: q.discountPaise / 100, total: q.totalPaise / 100, couponCode: coupon?.code || null };
+    return { experienceId: String(exp._id), experienceSlug: (0, experiences_1.publicSlugFor)(exp.slug), experienceName: exp.name, pricePerHourPerPersonPaise: ratePaise, ratePerHour: ratePaise / 100, ratePerPersonPerHour: ratePaise / 100, durationHours: hours, playerCount: players, subtotalPaise: q.subtotalPaise, discountPaise: q.discountPaise, totalPaise: q.totalPaise, subtotal: q.subtotalPaise / 100, discount: q.discountPaise / 100, total: q.totalPaise / 100, couponCode: coupon?.code || null };
 }
 async function createBookingFromHold(userId, holdId, opts) {
     if (opts.idempotencyKey) {
@@ -62,11 +66,32 @@ async function createBookingFromHold(userId, holdId, opts) {
     const st = await models_1.GamingStation.findById(hold.stationId);
     const ct = await models_1.ConsoleType.findById(st.consoleTypeId);
     const hours = (hold.endMin - hold.startMin) / 60;
-    // ASTRANOVA holds carry an immutable per-person quote snapshot; the booking
-    // is priced from that snapshot, never re-priced. Legacy/walk-in holds fall
+    // NOVYX: playerCount/experienceSlug may arrive on the booking body;
+    // absent values fall back to the hold. A change re-quotes (and re-validates
+    // station compatibility) instead of silently keeping the hold snapshot.
+    const wantPlayers = opts.playerCount != null ? (0, experiences_1.validatePlayerCount)(opts.playerCount) : (hold.playerCount || 1);
+    const wantSlug = opts.experienceSlug || opts.experienceId || hold.experienceSlug;
+    if (wantSlug && (wantPlayers !== (hold.playerCount || 1) || (0, experiences_1.publicSlugFor)(String(wantSlug)) !== (0, experiences_1.publicSlugFor)(String(hold.experienceSlug || '')) || hold.totalPaise == null)) {
+        const exp = await (0, availability_service_1.resolveExperience)(String(wantSlug));
+        await (0, availability_service_1.validateExperienceForStation)(exp, String(hold.stationId), wantPlayers, opts.gameIds || hold.gameIds || []);
+        const q = await quoteBooking(userId, { experienceSlug: exp.slug, durationHours: hours, playerCount: wantPlayers, couponCode: opts.couponCode || hold.couponCode });
+        hold.experienceId = exp._id;
+        hold.experienceSlug = q.experienceSlug;
+        hold.experienceName = q.experienceName;
+        hold.experienceNameSnapshot = q.experienceName;
+        hold.playerCount = wantPlayers;
+        hold.pricePerHourPerPersonPaise = q.pricePerHourPerPersonPaise;
+        hold.subtotalPaise = q.subtotalPaise;
+        hold.discountPaise = q.discountPaise;
+        hold.totalPaise = q.totalPaise;
+        hold.couponCode = q.couponCode || undefined;
+        await hold.save();
+    }
+    // Holds carry an immutable per-person quote snapshot; the booking is priced
+    // from that snapshot, never re-priced. Legacy holds without a snapshot fall
     // back to console per-hour pricing.
     const hasQuote = hold.totalPaise != null && hold.subtotalPaise != null;
-    const priced = hasQuote ? { subtotal: hold.subtotalPaise / 100, tax: 0, total: hold.totalPaise / 100 } : (0, pricing_1.priceFor)(hours, ct.pricePerHour, 0);
+    const priced = hasQuote ? { subtotal: hold.subtotalPaise / 100, tax: 0, total: hold.totalPaise / 100 } : (0, pricing_1.priceFor)(hours, ct.pricePerHour * (hold.playerCount || 1), 0);
     let discount = hasQuote ? (hold.discountPaise || 0) / 100 : 0, coupon = null;
     const couponCode = opts.couponCode || hold.couponCode;
     if (couponCode) {
@@ -80,7 +105,7 @@ async function createBookingFromHold(userId, holdId, opts) {
     const parlor = await models_1.Parlor.findById(hold.parlorId);
     const payAt = !!opts.payAtParlor && parlor.payAtParlor;
     const isUpi = opts.paymentMethod === 'upi';
-    const bk = await models_1.Booking.create({ code: (0, tokens_1.bookingCode)(), userId, parlorId: hold.parlorId, stationId: hold.stationId, consoleTypeId: ct._id, date: hold.date, start: fmt(hold.startMin), end: fmt(hold.endMin), startMin: hold.startMin, endMin: hold.endMin, durationHours: hours, gameIds: opts.gameIds || [], source: opts.source || 'app', paymentMethod: opts.paymentMethod || (payAt ? 'counter' : undefined), experienceId: hold.experienceId, experienceNameSnapshot: hold.experienceNameSnapshot, playerCount: hold.playerCount || 1, pricePerHourPerPersonPaise: hold.pricePerHourPerPersonPaise, subtotalPaise: hasQuote ? hold.subtotalPaise : Math.round(priced.subtotal * 100), discountPaise: Math.round(discount * 100), totalPaise: hasQuote ? hold.totalPaise : Math.round((priced.subtotal - discount) * 100), idempotencyKey: opts.idempotencyKey || undefined, subtotal: priced.subtotal, tax: 0, discount, total: priced.subtotal - discount, couponCode: coupon?.code, paymentStatus: isUpi ? 'upi_pending' : (payAt ? 'pay_at_parlor' : 'pending'), status: payAt ? 'confirmed' : 'pending', qrToken: (0, tokens_1.qrToken)() });
+    const bk = await models_1.Booking.create({ code: (0, tokens_1.bookingCode)(), userId, parlorId: hold.parlorId, stationId: hold.stationId, consoleTypeId: ct._id, date: hold.date, start: fmt(hold.startMin), end: fmt(hold.endMin), startMin: hold.startMin, endMin: hold.endMin, durationHours: hours, gameIds: opts.gameIds || [], source: opts.source || 'app', paymentMethod: opts.paymentMethod || (payAt ? 'counter' : undefined), experienceId: hold.experienceId, experienceSlug: hold.experienceSlug ? (0, experiences_1.publicSlugFor)(hold.experienceSlug) : undefined, experienceName: hold.experienceName || hold.experienceNameSnapshot, experienceNameSnapshot: hold.experienceNameSnapshot, playerCount: hold.playerCount || 1, pricePerHourPerPersonPaise: hold.pricePerHourPerPersonPaise, subtotalPaise: hasQuote ? hold.subtotalPaise : Math.round(priced.subtotal * 100), discountPaise: Math.round(discount * 100), totalPaise: hasQuote ? hold.totalPaise : Math.round((priced.subtotal - discount) * 100), idempotencyKey: opts.idempotencyKey || undefined, subtotal: priced.subtotal, tax: 0, discount, total: priced.subtotal - discount, couponCode: coupon?.code, paymentStatus: isUpi ? 'upi_pending' : (payAt ? 'pay_at_parlor' : 'pending'), status: payAt ? 'confirmed' : 'pending', qrToken: (0, tokens_1.qrToken)() });
     hold.status = 'converted';
     await hold.save();
     if (coupon) {

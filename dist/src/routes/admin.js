@@ -1,4 +1,37 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -12,6 +45,8 @@ const models_1 = require("../models");
 const env_1 = require("../config/env");
 const availability_service_1 = require("../services/availability.service");
 const booking_service_1 = require("../services/booking.service");
+const experience_service_1 = require("../services/experience.service");
+const experiences_1 = require("../config/experiences");
 const notification_service_1 = require("../services/notification.service");
 const time_1 = require("../utils/time");
 const adminAuth_1 = require("../middleware/adminAuth");
@@ -82,7 +117,9 @@ exports.admin.get('/stats', async (req, res, next) => {
         const activeStations = await models_1.GamingStation.countDocuments({ status: 'active', maintenance: false });
         const totalStations = await models_1.GamingStation.countDocuments();
         const walkIns = await models_1.Booking.countDocuments({ ...dateQ, source: 'walkin' });
-        ok(res, { from, to, totalBookings, byStatus, revenue, paidOnline, payAtParlor, refunds, netRevenue: revenue - refunds, activeStations, totalStations, walkIns });
+        const playerRows = await models_1.Booking.aggregate([{ $match: { ...dateQ, status: { $ne: 'cancelled' } } }, { $group: { _id: null, total: { $sum: { $ifNull: ['$playerCount', 1] } } } }]);
+        const totalPlayers = playerRows[0]?.total || 0;
+        ok(res, { from, to, totalBookings, byStatus, revenue, paidOnline, payAtParlor, refunds, netRevenue: revenue - refunds, activeStations, totalStations, walkIns, totalPlayers });
     }
     catch (e) {
         next(e);
@@ -223,7 +260,9 @@ exports.admin.post('/bookings/:id/complete', async (req, res, next) => {
 // and coupon rules are identical — no duplicated booking logic.
 exports.admin.post('/walkin-bookings', async (req, res, next) => {
     try {
-        const { name, phone, email, stationId, date, start, startMin, end, endMin, durationHours, gameIds, games, couponCode, paymentMethod, paymentStatus } = req.body || {};
+        const { name, phone, email, stationId, date, start, startMin, end, endMin, durationHours, gameIds, games, couponCode, paymentMethod, paymentStatus, experienceId } = req.body || {};
+        let { experienceSlug } = req.body || {};
+        const players = (0, experiences_1.validatePlayerCount)(req.body?.playerCount ?? 1);
         if (!name || !phone || !stationId || !date || (start == null && startMin == null))
             return res.status(400).json({ error: 'MISSING_FIELDS', message: 'name, phone, stationId, date and start are required' });
         const digits = String(phone).replace(/\D/g, '');
@@ -238,7 +277,12 @@ exports.admin.post('/walkin-bookings', async (req, res, next) => {
             const gs = await models_1.Game.find({ title: { $in: games } });
             gIds = gs.map(g => String(g._id));
         }
-        const hold = await (0, availability_service_1.createHold)(String(user._id), stationId, date, sMin, eMin, env_1.env.holdMinutes);
+        if (!experienceId && !experienceSlug) {
+            const st = await models_1.GamingStation.findById(stationId).populate('consoleTypeId');
+            experienceSlug = st?.consoleTypeId?.slug;
+        }
+        const quote = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceId, experienceSlug, durationHours: (eMin - sMin) / 60, playerCount: players, couponCode: couponCode || undefined });
+        const hold = await (0, availability_service_1.createHold)(String(user._id), stationId, date, sMin, eMin, env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: players, gameIds: gIds || [], quote, couponCode: quote.couponCode || undefined });
         const payAt = paymentStatus === 'pay_at_parlor' || paymentMethod === 'Pay at Parlor';
         const bk = await (0, booking_service_1.createBookingFromHold)(String(user._id), String(hold._id), { gameIds: gIds, couponCode: couponCode || undefined, payAtParlor: payAt });
         bk.source = 'walkin';
@@ -570,6 +614,28 @@ function allowedActions(b) {
     return a;
 }
 exports.admin.get('/system/health', async (_req, res) => ok(res, { status: 'ok', databaseConnected: true, serverNow: new Date().toISOString(), istToday: istToday(), version: 'admin-blueprint-1' }));
+// ONE-TIME NOVYX fresh start (owner order 2026-12-12): wipe ALL old data and
+// reseed fresh NOVYX launch data. Admin-auth + CSRF protected (router guard).
+// Remove this endpoint after the reset has been run on live.
+exports.admin.post('/system/reset-novyx', async (req, res, next) => {
+    try {
+        if (req.body?.confirm !== 'DELETE-ALL-OLD-DATA')
+            return res.status(400).json({ error: 'CONFIRM_REQUIRED' });
+        const mongoose = (await Promise.resolve().then(() => __importStar(require('mongoose')))).default;
+        const names = Object.keys(mongoose.connection.collections);
+        for (const n of names) {
+            if (n === 'adminsessions')
+                continue;
+            await mongoose.connection.collections[n].deleteMany({});
+        }
+        const { seedIfEmpty } = await Promise.resolve().then(() => __importStar(require('../seed/seedIfEmpty')));
+        await seedIfEmpty();
+        ok(res, { reset: true, collectionsCleared: names.filter(n => n !== 'adminsessions') });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.admin.get('/occupancy', async (req, res, next) => {
     try {
         const date = String(req.query.date || istToday());
@@ -685,20 +751,62 @@ exports.admin.get('/reports', async (req, res, next) => {
 });
 exports.admin.post('/bookings/quote', async (req, res, next) => {
     try {
-        const { stationId, durationHours, couponCode } = req.body || {};
+        const { stationId, durationHours, couponCode, experienceSlug, experienceId } = req.body || {};
         const st = await models_1.GamingStation.findById(stationId).populate('consoleTypeId');
         if (!st)
             return res.status(404).json({ error: 'STATION_NOT_FOUND' });
         const hours = +durationHours || 1;
-        const subtotal = (st.consoleTypeId?.pricePerHour || 0) * hours;
+        const players = (0, experiences_1.validatePlayerCount)(req.body?.playerCount ?? 1);
+        const slug = experienceSlug || experienceId || st.consoleTypeId?.slug;
+        const hourlyRate = slug ? await (0, experience_service_1.ratePerHourFor)(String(slug)) : (st.consoleTypeId?.pricePerHour || 0);
+        const subtotal = hourlyRate * hours * players;
         let discount = 0;
         if (couponCode) {
             const c = await models_1.Coupon.findOne({ code: String(couponCode).toUpperCase(), active: true });
             if (c) {
                 discount = c.type === 'percent' ? Math.min(Math.round(subtotal * c.value / 100), c.maxDiscount || Infinity) : c.value;
+                discount = Math.min(discount, subtotal);
             }
         }
-        ok(res, { stationId, hourlyRate: st.consoleTypeId?.pricePerHour, durationHours: hours, subtotal, discount, total: subtotal - discount, expiresAt: new Date(Date.now() + 2 * 60000) });
+        ok(res, { stationId, experienceSlug: slug, hourlyRate, ratePerHour: hourlyRate, durationHours: hours, playerCount: players, subtotal, discount, total: subtotal - discount, expiresAt: new Date(Date.now() + 2 * 60000) });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+// ── experiences (NOVYX rates) ───────────────────────────────────────────────
+// PS5/PS4 rate edits write ConsoleType.pricePerHour; wheel/GTA6 write the
+// parlor doc (wheelRate/gta6Rate). GamingExperience paise is kept in sync.
+exports.admin.get('/experiences', async (_req, res, next) => { try {
+    ok(res, await (0, experience_service_1.listExperiences)(true));
+}
+catch (e) {
+    next(e);
+} });
+exports.admin.put('/experiences/:slug', async (req, res, next) => {
+    try {
+        const def = (0, experiences_1.defFor)(String(req.params.slug));
+        if (!def)
+            return res.status(404).json({ error: 'EXPERIENCE_NOT_FOUND' });
+        const rate = +req.body?.ratePerHour;
+        if (!(rate > 0))
+            return res.status(400).json({ error: 'INVALID_RATE', message: 'ratePerHour must be greater than 0' });
+        if (def.slug === 'ps5' || def.slug === 'ps4') {
+            await models_1.ConsoleType.updateOne({ slug: def.consoleSlug }, { $set: { pricePerHour: rate } });
+        }
+        else {
+            const parlor = await models_1.Parlor.findOne();
+            if (!parlor)
+                return res.status(404).json({ error: 'PARLOR_NOT_FOUND' });
+            if (def.slug === 'wheel')
+                parlor.wheelRate = rate;
+            else
+                parlor.gta6Rate = rate;
+            await parlor.save();
+        }
+        await models_1.GamingExperience.updateOne({ slug: def.dbSlug }, { $set: { pricePerHourPerPersonPaise: Math.round(rate * 100) } });
+        const rows = await (0, experience_service_1.listExperiences)(true);
+        ok(res, rows.find((r) => r.slug === def.slug));
     }
     catch (e) {
         next(e);

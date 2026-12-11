@@ -9,7 +9,9 @@ function applyCoupon(subtotal, c) { if (!c)
     return { discount: 0, total: subtotal, valid: false, reason: 'Minimum booking amount not reached' }; let d = c.type === 'percent' ? Math.floor(subtotal * c.value / 100) : c.value; if (c.maxDiscount)
     d = Math.min(d, c.maxDiscount); d = Math.min(d, subtotal); return { discount: d, total: subtotal - d, valid: true }; }
 function priceFor(hours, perHour, taxRate = 0) { const subtotal = Math.round(hours * perHour); const tax = Math.round(subtotal * taxRate); return { subtotal, tax, total: subtotal + tax }; }
-// ASTRANOVA per-person pricing (paise-exact, server is source of truth).
+// NOVYX per-person pricing: rate x hours x playerCount (server is source
+// of truth). Rupees stay the primary booking amounts; paise snapshots are
+// kept alongside (see config/experiences.ts deviation note).
 function quotePaise(ratePerHourPerPersonPaise, hours, playerCount, coupon) {
     const subtotalPaise = Math.round(ratePerHourPerPersonPaise * hours * playerCount);
     let discountPaise = 0;
@@ -22,4 +24,4 @@ function quotePaise(ratePerHourPerPersonPaise, hours, playerCount, coupon) {
     const totalPaise = Math.max(0, subtotalPaise - discountPaise);
     return { valid: true, subtotalPaise, discountPaise, totalPaise };
 }
-exports.EXPERIENCE_RATES = { ps4: 7000, ps5: 12000, gta6: 20000, 'steering-wheel': 15000 };
+exports.EXPERIENCE_RATES = { ps4: 7000, ps5: 12000, gta6: 20000, wheel: 15000, 'steering-wheel': 15000 };

@@ -1,8 +1,10 @@
 import {Router} from 'express'; import bcrypt from 'bcryptjs'; import crypto from 'crypto'; import {Types} from 'mongoose';
-import {User,Parlor,ConsoleType,GamingStation,Game,Booking,Payment,Coupon} from '../models';
+import {User,Parlor,ConsoleType,GamingStation,Game,Booking,Payment,Coupon,GamingExperience} from '../models';
 import {env} from '../config/env';
 import {createHold} from '../services/availability.service';
-import {createBookingFromHold,cancelBooking,reschedule} from '../services/booking.service';
+import {createBookingFromHold,cancelBooking,reschedule,quoteBooking} from '../services/booking.service';
+import {listExperiences,ratePerHourFor} from '../services/experience.service';
+import {dbSlugFor,defFor,validatePlayerCount} from '../config/experiences';
 import {notify} from '../services/notification.service';
 import {toMinutes,toHHMM} from '../utils/time';
 import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
@@ -64,7 +66,9 @@ admin.get('/stats',async(req,res,next)=>{try{
   const activeStations=await GamingStation.countDocuments({status:'active',maintenance:false});
   const totalStations=await GamingStation.countDocuments();
   const walkIns=await Booking.countDocuments({...dateQ,source:'walkin'});
-  ok(res,{from,to,totalBookings,byStatus,revenue,paidOnline,payAtParlor,refunds,netRevenue:revenue-refunds,activeStations,totalStations,walkIns});
+  const playerRows:any[]=await Booking.aggregate([{$match:{...dateQ,status:{$ne:'cancelled'}}},{$group:{_id:null,total:{$sum:{$ifNull:['$playerCount',1]}}}}]);
+  const totalPlayers=playerRows[0]?.total||0;
+  ok(res,{from,to,totalBookings,byStatus,revenue,paidOnline,payAtParlor,refunds,netRevenue:revenue-refunds,activeStations,totalStations,walkIns,totalPlayers});
 }catch(e){next(e)}});
 
 // ── bookings ────────────────────────────────────────────────────────────────
@@ -122,7 +126,9 @@ admin.post('/bookings/:id/complete',async(req,res,next)=>{try{
 // (createHold → createBookingFromHold) so availability, locking, pricing
 // and coupon rules are identical — no duplicated booking logic.
 admin.post('/walkin-bookings',async(req,res,next)=>{try{
-  const {name,phone,email,stationId,date,start,startMin,end,endMin,durationHours,gameIds,games,couponCode,paymentMethod,paymentStatus}=req.body||{};
+  const {name,phone,email,stationId,date,start,startMin,end,endMin,durationHours,gameIds,games,couponCode,paymentMethod,paymentStatus,experienceId}=req.body||{};
+  let {experienceSlug}=req.body||{};
+  const players=validatePlayerCount(req.body?.playerCount??1);
   if(!name||!phone||!stationId||!date||(start==null&&startMin==null)) return res.status(400).json({error:'MISSING_FIELDS',message:'name, phone, stationId, date and start are required'});
   const digits=String(phone).replace(/\D/g,''); const norm=digits.length>10?digits.slice(-10):digits;
   let user:any=await User.findOne({phone:norm});
@@ -131,7 +137,9 @@ admin.post('/walkin-bookings',async(req,res,next)=>{try{
   const eMin=endMin!=null?+endMin:(end?toMinutes(String(end)):sMin+(+durationHours||1)*60);
   let gIds=gameIds;
   if(!gIds&&Array.isArray(games)&&games.length){ const gs:any[]=await Game.find({title:{$in:games}}); gIds=gs.map(g=>String(g._id)); }
-  const hold:any=await createHold(String(user._id),stationId,date,sMin,eMin,env.holdMinutes);
+  if(!experienceId&&!experienceSlug){ const st:any=await GamingStation.findById(stationId).populate('consoleTypeId'); experienceSlug=st?.consoleTypeId?.slug; }
+  const quote=await quoteBooking(String(user._id),{experienceId,experienceSlug,durationHours:(eMin-sMin)/60,playerCount:players,couponCode:couponCode||undefined});
+  const hold:any=await createHold(String(user._id),stationId,date,sMin,eMin,env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gIds||[],quote,couponCode:quote.couponCode||undefined});
   const payAt=paymentStatus==='pay_at_parlor'||paymentMethod==='Pay at Parlor';
   const bk:any=await createBookingFromHold(String(user._id),String(hold._id),{gameIds:gIds,couponCode:couponCode||undefined,payAtParlor:payAt});
   bk.source='walkin';
@@ -269,6 +277,18 @@ function allowedActions(b:any){
   return a;
 }
 admin.get('/system/health',async(_req,res)=>ok(res,{status:'ok',databaseConnected:true,serverNow:new Date().toISOString(),istToday:istToday(),version:'admin-blueprint-1'}));
+// ONE-TIME NOVYX fresh start (owner order 2026-12-12): wipe ALL old data and
+// reseed fresh NOVYX launch data. Admin-auth + CSRF protected (router guard).
+// Remove this endpoint after the reset has been run on live.
+admin.post('/system/reset-novyx',async(req,res,next)=>{try{
+  if(req.body?.confirm!=='DELETE-ALL-OLD-DATA') return res.status(400).json({error:'CONFIRM_REQUIRED'});
+  const mongoose=(await import('mongoose')).default;
+  const names=Object.keys(mongoose.connection.collections);
+  for(const n of names){ if(n==='adminsessions') continue; await mongoose.connection.collections[n].deleteMany({}); }
+  const {seedIfEmpty}=await import('../seed/seedIfEmpty');
+  await seedIfEmpty();
+  ok(res,{reset:true,collectionsCleared:names.filter(n=>n!=='adminsessions')});
+}catch(e){next(e)}});
 admin.get('/occupancy',async(req,res,next)=>{try{
   const date=String(req.query.date||istToday()); const now=istNow(); const nowMin=now.getHours()*60+now.getMinutes(); const isToday=date===istToday();
   const stations:any[]=await GamingStation.find().populate('consoleTypeId').sort({name:1});
@@ -330,11 +350,35 @@ admin.get('/reports',async(req,res,next)=>{try{
   ok(res,{from,to,summary:{gross:sum(collections),cash:sum(collections.filter((p:any)=>/cash/i.test(p.method||''))),upi:sum(collections.filter((p:any)=>/upi/i.test(p.method||''))),refunds:sum(refunds),net:sum(collections)-sum(refunds),totalBookings:bookings.length,cancelled:bookings.filter((b:any)=>b.status==='cancelled').length,walkIns:bookings.filter((b:any)=>b.source==='walkin').length},revenueSeries:Object.entries(byDay).sort().map(([date,amount])=>({date,amount})),hourlyBookings:Object.entries(hourly).sort().map(([hour,count])=>({hour,count})),stationUtilization:stationUtil,gameSelections:Object.entries(gameCount).map(([game,count])=>({game,count})).sort((a:any,b:any)=>b.count-a.count)});
 }catch(e){next(e)}});
 admin.post('/bookings/quote',async(req,res,next)=>{try{
-  const {stationId,durationHours,couponCode}=req.body||{}; const st:any=await GamingStation.findById(stationId).populate('consoleTypeId');
+  const {stationId,durationHours,couponCode,experienceSlug,experienceId}=req.body||{}; const st:any=await GamingStation.findById(stationId).populate('consoleTypeId');
   if(!st) return res.status(404).json({error:'STATION_NOT_FOUND'});
-  const hours=+durationHours||1; const subtotal=(st.consoleTypeId?.pricePerHour||0)*hours; let discount=0;
-  if(couponCode){ const c:any=await Coupon.findOne({code:String(couponCode).toUpperCase(),active:true}); if(c){ discount=c.type==='percent'?Math.min(Math.round(subtotal*c.value/100),c.maxDiscount||Infinity):c.value; } }
-  ok(res,{stationId,hourlyRate:st.consoleTypeId?.pricePerHour,durationHours:hours,subtotal,discount,total:subtotal-discount,expiresAt:new Date(Date.now()+2*60000)});
+  const hours=+durationHours||1; const players=validatePlayerCount(req.body?.playerCount??1);
+  const slug=experienceSlug||experienceId||st.consoleTypeId?.slug;
+  const hourlyRate=slug?await ratePerHourFor(String(slug)):(st.consoleTypeId?.pricePerHour||0);
+  const subtotal=hourlyRate*hours*players; let discount=0;
+  if(couponCode){ const c:any=await Coupon.findOne({code:String(couponCode).toUpperCase(),active:true}); if(c){ discount=c.type==='percent'?Math.min(Math.round(subtotal*c.value/100),c.maxDiscount||Infinity):c.value; discount=Math.min(discount,subtotal); } }
+  ok(res,{stationId,experienceSlug:slug,hourlyRate,ratePerHour:hourlyRate,durationHours:hours,playerCount:players,subtotal,discount,total:subtotal-discount,expiresAt:new Date(Date.now()+2*60000)});
+}catch(e){next(e)}});
+
+// ── experiences (NOVYX rates) ───────────────────────────────────────────────
+// PS5/PS4 rate edits write ConsoleType.pricePerHour; wheel/GTA6 write the
+// parlor doc (wheelRate/gta6Rate). GamingExperience paise is kept in sync.
+admin.get('/experiences',async(_req,res,next)=>{try{ ok(res,await listExperiences(true)); }catch(e){next(e)}});
+admin.put('/experiences/:slug',async(req,res,next)=>{try{
+  const def=defFor(String(req.params.slug));
+  if(!def) return res.status(404).json({error:'EXPERIENCE_NOT_FOUND'});
+  const rate=+req.body?.ratePerHour;
+  if(!(rate>0)) return res.status(400).json({error:'INVALID_RATE',message:'ratePerHour must be greater than 0'});
+  if(def.slug==='ps5'||def.slug==='ps4'){
+    await ConsoleType.updateOne({slug:def.consoleSlug},{$set:{pricePerHour:rate}});
+  }else{
+    const parlor:any=await Parlor.findOne(); if(!parlor) return res.status(404).json({error:'PARLOR_NOT_FOUND'});
+    if(def.slug==='wheel') parlor.wheelRate=rate; else parlor.gta6Rate=rate;
+    await parlor.save();
+  }
+  await GamingExperience.updateOne({slug:def.dbSlug},{$set:{pricePerHourPerPersonPaise:Math.round(rate*100)}});
+  const rows=await listExperiences(true);
+  ok(res,rows.find((r:any)=>r.slug===def.slug));
 }catch(e){next(e)}});
 admin.post('/bookings/qr-lookup',async(req,res,next)=>{try{
   const {token,bookingCode}=req.body||{};
