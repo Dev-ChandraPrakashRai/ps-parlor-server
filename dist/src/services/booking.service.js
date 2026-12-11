@@ -71,7 +71,7 @@ async function createBookingFromHold(userId, holdId, opts) {
     // station compatibility) instead of silently keeping the hold snapshot.
     const wantPlayers = opts.playerCount != null ? (0, experiences_1.validatePlayerCount)(opts.playerCount) : (hold.playerCount || 1);
     const wantSlug = opts.experienceSlug || opts.experienceId || hold.experienceSlug;
-    if (wantSlug && (wantPlayers !== (hold.playerCount || 1) || (0, experiences_1.publicSlugFor)(String(wantSlug)) !== (0, experiences_1.publicSlugFor)(String(hold.experienceSlug || '')) || hold.totalPaise == null)) {
+    if (wantSlug && (wantPlayers !== (hold.playerCount || 1) || (0, experiences_1.publicSlugFor)(String(wantSlug)) !== (0, experiences_1.publicSlugFor)(String(hold.experienceSlug || '')) || hold.totalPaise == null || (opts.couponCode && opts.couponCode.toUpperCase() !== (hold.couponCode || '').toUpperCase()))) {
         const exp = await (0, availability_service_1.resolveExperience)(String(wantSlug));
         await (0, availability_service_1.validateExperienceForStation)(exp, String(hold.stationId), wantPlayers, opts.gameIds || hold.gameIds || []);
         const q = await quoteBooking(userId, { experienceSlug: exp.slug, durationHours: hours, playerCount: wantPlayers, couponCode: opts.couponCode || hold.couponCode });

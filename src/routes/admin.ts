@@ -277,18 +277,6 @@ function allowedActions(b:any){
   return a;
 }
 admin.get('/system/health',async(_req,res)=>ok(res,{status:'ok',databaseConnected:true,serverNow:new Date().toISOString(),istToday:istToday(),version:'admin-blueprint-1'}));
-// ONE-TIME NOVYX fresh start (owner order 2026-12-12): wipe ALL old data and
-// reseed fresh NOVYX launch data. Admin-auth + CSRF protected (router guard).
-// Remove this endpoint after the reset has been run on live.
-admin.post('/system/reset-novyx',async(req,res,next)=>{try{
-  if(req.body?.confirm!=='DELETE-ALL-OLD-DATA') return res.status(400).json({error:'CONFIRM_REQUIRED'});
-  const mongoose=(await import('mongoose')).default;
-  const names=Object.keys(mongoose.connection.collections);
-  for(const n of names){ if(n==='adminsessions') continue; await mongoose.connection.collections[n].deleteMany({}); }
-  const {seedIfEmpty}=await import('../seed/seedIfEmpty');
-  await seedIfEmpty();
-  ok(res,{reset:true,collectionsCleared:names.filter(n=>n!=='adminsessions')});
-}catch(e){next(e)}});
 admin.get('/occupancy',async(req,res,next)=>{try{
   const date=String(req.query.date||istToday()); const now=istNow(); const nowMin=now.getHours()*60+now.getMinutes(); const isToday=date===istToday();
   const stations:any[]=await GamingStation.find().populate('consoleTypeId').sort({name:1});

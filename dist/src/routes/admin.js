@@ -1,37 +1,4 @@
 "use strict";
-var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    var desc = Object.getOwnPropertyDescriptor(m, k);
-    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
-      desc = { enumerable: true, get: function() { return m[k]; } };
-    }
-    Object.defineProperty(o, k2, desc);
-}) : (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    o[k2] = m[k];
-}));
-var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
-    Object.defineProperty(o, "default", { enumerable: true, value: v });
-}) : function(o, v) {
-    o["default"] = v;
-});
-var __importStar = (this && this.__importStar) || (function () {
-    var ownKeys = function(o) {
-        ownKeys = Object.getOwnPropertyNames || function (o) {
-            var ar = [];
-            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
-            return ar;
-        };
-        return ownKeys(o);
-    };
-    return function (mod) {
-        if (mod && mod.__esModule) return mod;
-        var result = {};
-        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
-        __setModuleDefault(result, mod);
-        return result;
-    };
-})();
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -614,28 +581,6 @@ function allowedActions(b) {
     return a;
 }
 exports.admin.get('/system/health', async (_req, res) => ok(res, { status: 'ok', databaseConnected: true, serverNow: new Date().toISOString(), istToday: istToday(), version: 'admin-blueprint-1' }));
-// ONE-TIME NOVYX fresh start (owner order 2026-12-12): wipe ALL old data and
-// reseed fresh NOVYX launch data. Admin-auth + CSRF protected (router guard).
-// Remove this endpoint after the reset has been run on live.
-exports.admin.post('/system/reset-novyx', async (req, res, next) => {
-    try {
-        if (req.body?.confirm !== 'DELETE-ALL-OLD-DATA')
-            return res.status(400).json({ error: 'CONFIRM_REQUIRED' });
-        const mongoose = (await Promise.resolve().then(() => __importStar(require('mongoose')))).default;
-        const names = Object.keys(mongoose.connection.collections);
-        for (const n of names) {
-            if (n === 'adminsessions')
-                continue;
-            await mongoose.connection.collections[n].deleteMany({});
-        }
-        const { seedIfEmpty } = await Promise.resolve().then(() => __importStar(require('../seed/seedIfEmpty')));
-        await seedIfEmpty();
-        ok(res, { reset: true, collectionsCleared: names.filter(n => n !== 'adminsessions') });
-    }
-    catch (e) {
-        next(e);
-    }
-});
 exports.admin.get('/occupancy', async (req, res, next) => {
     try {
         const date = String(req.query.date || istToday());
