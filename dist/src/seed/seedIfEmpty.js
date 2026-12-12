@@ -71,7 +71,10 @@ async function ensureNovyx() {
         { slug: 'steering-wheel', name: 'Steering Wheel Racing', description: 'Racing rig with steering wheel (Station 1)', pricePerHourPerPersonPaise: 15000, compatibleStationIds: stations.filter(st => (st.equipment || []).includes('steering-wheel')).map(st => st._id), compatibleGameIds: racing, minPlayers: 1, maxPlayers: 2, status: 'active', sortOrder: 4 },
     ];
     for (const d of defs) {
-        await models_1.GamingExperience.findOneAndUpdate({ slug: d.slug }, { $set: { ...d, isActive: true } }, { upsert: true, new: true });
+        // status + rate are owner-controlled from admin: set only on first
+        // insert, never overwrite on boot (else Hidden/Coming Soon resets).
+        const { status, pricePerHourPerPersonPaise, ...rest } = d;
+        await models_1.GamingExperience.findOneAndUpdate({ slug: d.slug }, { $set: { ...rest, isActive: true }, $setOnInsert: { status, pricePerHourPerPersonPaise } }, { upsert: true, new: true });
     }
 }
 exports.ensureAstranova = ensureNovyx;

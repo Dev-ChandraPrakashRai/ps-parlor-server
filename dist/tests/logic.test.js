@@ -31,3 +31,24 @@ const availability_service_2 = require("../src/services/availability.service");
     (0, vitest_1.it)('blocks overlapping ranges', () => { (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 660, 780)).toBe(false); (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 780, 900)).toBe(false); (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 720, 840)).toBe(false); });
     (0, vitest_1.it)('allows touching/adjacent ranges', () => { (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 600, 720)).toBe(true); (0, vitest_1.expect)((0, availability_service_2.intervalFree)(busy, 840, 960)).toBe(true); (0, vitest_1.expect)((0, availability_service_2.intervalFree)([], 720, 840)).toBe(true); });
 });
+const experiences_1 = require("../src/config/experiences");
+(0, vitest_1.describe)('experience status control', () => {
+    (0, vitest_1.it)('DB status authoritative over config default (GTA6 can activate, PS5 can coming_soon)', () => {
+        (0, vitest_1.expect)((0, experiences_1.resolveExperienceStatus)({ status: 'active', isActive: true }, (0, experiences_1.defFor)('gta6'))).toBe('active');
+        (0, vitest_1.expect)((0, experiences_1.resolveExperienceStatus)({ status: 'coming_soon', isActive: true }, (0, experiences_1.defFor)('ps5'))).toBe('coming_soon');
+        (0, vitest_1.expect)((0, experiences_1.resolveExperienceStatus)({ status: 'hidden', isActive: true }, (0, experiences_1.defFor)('wheel'))).toBe('hidden');
+    });
+    (0, vitest_1.it)('config default only when no doc; legacy inactive/isActive=false = hidden', () => {
+        (0, vitest_1.expect)((0, experiences_1.resolveExperienceStatus)(null, (0, experiences_1.defFor)('gta6'))).toBe('coming_soon');
+        (0, vitest_1.expect)((0, experiences_1.resolveExperienceStatus)(null, (0, experiences_1.defFor)('ps5'))).toBe('active');
+        (0, vitest_1.expect)((0, experiences_1.resolveExperienceStatus)({ status: 'inactive', isActive: true }, (0, experiences_1.defFor)('ps5'))).toBe('hidden');
+        (0, vitest_1.expect)((0, experiences_1.resolveExperienceStatus)({ status: 'active', isActive: false }, (0, experiences_1.defFor)('ps5'))).toBe('hidden');
+    });
+    (0, vitest_1.it)('validates status enum', () => {
+        (0, vitest_1.expect)((0, experiences_1.isValidExperienceStatus)('hidden')).toBe(true);
+        (0, vitest_1.expect)((0, experiences_1.isValidExperienceStatus)('maintenance')).toBe(true);
+        (0, vitest_1.expect)((0, experiences_1.resolveExperienceStatus)({ status: 'maintenance', isActive: true }, (0, experiences_1.defFor)('ps5'))).toBe('maintenance');
+        (0, vitest_1.expect)((0, experiences_1.isValidExperienceStatus)('inactive')).toBe(false);
+        (0, vitest_1.expect)((0, experiences_1.isValidExperienceStatus)('bogus')).toBe(false);
+    });
+});

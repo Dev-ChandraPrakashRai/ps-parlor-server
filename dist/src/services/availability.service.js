@@ -95,11 +95,16 @@ async function resolveExperience(ref) {
     if (!ref)
         return null;
     const exp = await models_1.GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(ref) ? { _id: ref } : { slug: (0, experiences_1.dbSlugFor)(ref) });
-    if (!exp || !exp.isActive)
+    const def = (0, experiences_1.defFor)(ref);
+    if (!exp && !def)
         throw Object.assign(new Error('Experience not found'), { status: 404, code: 'EXPERIENCE_NOT_FOUND' });
-    // GTA 6 Special stays Coming Soon / not bookable until the owner confirms.
-    if (exp.status !== 'active')
-        throw Object.assign(new Error(exp.name + ' is coming soon — booking abhi start nahi hui'), { status: 422, code: 'EXPERIENCE_UNAVAILABLE' });
+    // Owner status control: only 'active' is bookable. coming_soon and hidden
+    // (incl. legacy inactive/isActive=false) reject hold/quote/booking alike.
+    const status = (0, experiences_1.resolveExperienceStatus)(exp, def || { status: 'active' });
+    if (status !== 'active')
+        throw Object.assign(new Error((exp?.name || def?.name) + ' ' + (status === 'hidden' ? 'abhi available nahi hai' : status === 'maintenance' ? 'maintenance me hai — booking kuch der band hai' : 'is coming soon — booking abhi start nahi hui')), { status: 422, code: 'EXPERIENCE_UNAVAILABLE' });
+    if (!exp)
+        throw Object.assign(new Error('Experience not found'), { status: 404, code: 'EXPERIENCE_NOT_FOUND' });
     return exp;
 }
 async function validateExperienceForStation(exp, stationId, playerCount, gameIds = []) {

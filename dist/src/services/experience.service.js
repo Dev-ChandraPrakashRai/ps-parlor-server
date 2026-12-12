@@ -46,8 +46,10 @@ function stationSupportsExperience(slugOrDbSlug, station) {
 // mapped station counts). Merges config defs with stored GamingExperience
 // docs (status/players/compatibility) and live rates.
 async function listExperiences(withStationCounts = false) {
+    // withStationCounts=true is the admin variant: includes hidden rows so the
+    // owner can restore them. Public list excludes hidden entirely.
     const [docs, stations] = await Promise.all([
-        models_1.GamingExperience.find({ isActive: true }),
+        models_1.GamingExperience.find({}),
         withStationCounts ? models_1.GamingStation.find({ status: 'active' }).populate('consoleTypeId') : Promise.resolve([]),
     ]);
     const byDbSlug = new Map(docs.map((d) => [d.slug, d]));
@@ -55,7 +57,9 @@ async function listExperiences(withStationCounts = false) {
     for (const def of experiences_1.EXPERIENCE_DEFS) {
         const doc = byDbSlug.get(def.dbSlug);
         const ratePerHour = await ratePerHourFor(def.slug);
-        const status = doc?.status === 'coming_soon' || def.status === 'coming_soon' ? 'coming_soon' : 'active';
+        const status = (0, experiences_1.resolveExperienceStatus)(doc, def);
+        if (!withStationCounts && status === 'hidden')
+            continue;
         const row = {
             _id: doc?._id, slug: def.slug, name: doc?.name || def.name,
             ratePerHour, ratePaise: Math.round(ratePerHour * 100),

@@ -1,4 +1,4 @@
-import {Booking,BookingHold,GamingStation,Parlor,GamingExperience,Game} from '../models'; import {generateSlots,overlaps,isPastSlot,holdExpired} from '../utils/time'; import {dbSlugFor,publicSlugFor,validatePlayerCount} from '../config/experiences'; import {stationSupportsExperience} from './experience.service';
+import {Booking,BookingHold,GamingStation,Parlor,GamingExperience,Game} from '../models'; import {generateSlots,overlaps,isPastSlot,holdExpired} from '../utils/time'; import {dbSlugFor,publicSlugFor,validatePlayerCount,defFor,resolveExperienceStatus} from '../config/experiences'; import {stationSupportsExperience} from './experience.service';
 // In-memory lock serialises hold creation per station+date in a single process; with Mongo replica-set the same check runs inside a transaction (see createHold). Both together prevent double-booking.
 const locks=new Map<string,Promise<any>>();
 export function withLock<T>(key:string,fn:()=>Promise<T>):Promise<T>{ const prev=locks.get(key)||Promise.resolve(); const run=prev.then(fn,fn); locks.set(key,run.catch(()=>{})); return run; }
@@ -66,9 +66,13 @@ export interface HoldOpts{experienceId?:string;experienceSlug?:string;playerCoun
 export async function resolveExperience(ref?:string){
  if(!ref) return null;
  const exp:any=await GamingExperience.findOne(/^[0-9a-fA-F]{24}$/.test(ref)?{_id:ref}:{slug:dbSlugFor(ref)});
- if(!exp||!exp.isActive) throw Object.assign(new Error('Experience not found'),{status:404,code:'EXPERIENCE_NOT_FOUND'});
- // GTA 6 Special stays Coming Soon / not bookable until the owner confirms.
- if(exp.status!=='active') throw Object.assign(new Error(exp.name+' is coming soon — booking abhi start nahi hui'),{status:422,code:'EXPERIENCE_UNAVAILABLE'});
+ const def=defFor(ref);
+ if(!exp&&!def) throw Object.assign(new Error('Experience not found'),{status:404,code:'EXPERIENCE_NOT_FOUND'});
+ // Owner status control: only 'active' is bookable. coming_soon and hidden
+ // (incl. legacy inactive/isActive=false) reject hold/quote/booking alike.
+ const status=resolveExperienceStatus(exp,def||{status:'active'});
+ if(status!=='active') throw Object.assign(new Error((exp?.name||def?.name)+' '+(status==='hidden'?'abhi available nahi hai':status==='maintenance'?'maintenance me hai — booking kuch der band hai':'is coming soon — booking abhi start nahi hui')),{status:422,code:'EXPERIENCE_UNAVAILABLE'});
+ if(!exp) throw Object.assign(new Error('Experience not found'),{status:404,code:'EXPERIENCE_NOT_FOUND'});
  return exp;
 }
 export async function validateExperienceForStation(exp:any,stationId:string,playerCount:number,gameIds:string[]=[]){

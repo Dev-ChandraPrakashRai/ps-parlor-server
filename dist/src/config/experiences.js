@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MAX_PLAYERS = exports.defFor = exports.publicSlugFor = exports.dbSlugFor = exports.EXPERIENCE_DEFS = void 0;
+exports.MAX_PLAYERS = exports.defFor = exports.publicSlugFor = exports.dbSlugFor = exports.isValidExperienceStatus = exports.EXPERIENCE_STATUSES = exports.EXPERIENCE_DEFS = void 0;
+exports.resolveExperienceStatus = resolveExperienceStatus;
 exports.validatePlayerCount = validatePlayerCount;
 // NOVYX experiences — business source of truth (Master Prompt §01/§07).
 // Rates are PER HOUR PER PERSON: total = rate × hours × playerCount − coupon.
@@ -18,6 +19,24 @@ exports.EXPERIENCE_DEFS = [
     { slug: 'gta6', dbSlug: 'gta6', name: 'GTA 6 Special', consoleSlug: 'ps5', defaultRatePerHour: 200, status: 'coming_soon', description: 'GTA VI special session — coming soon', sortOrder: 3 },
     { slug: 'wheel', dbSlug: 'steering-wheel', name: 'Steering Wheel Racing', consoleSlug: 'ps5', defaultRatePerHour: 150, status: 'active', description: 'Racing rig with steering wheel (Station 1)', sortOrder: 4 },
 ];
+// Owner-controlled visibility (admin Experiences page): active = bookable,
+// coming_soon/maintenance = shown with badge, not bookable, hidden = removed from user
+// app entirely. DB doc status is authoritative; def.status is only the
+// default when no doc exists yet (GTA6 defaults coming_soon, owner can
+// activate it from admin).
+exports.EXPERIENCE_STATUSES = ['active', 'coming_soon', 'maintenance', 'hidden'];
+const isValidExperienceStatus = (v) => exports.EXPERIENCE_STATUSES.includes(v);
+exports.isValidExperienceStatus = isValidExperienceStatus;
+// Legacy 'inactive' (old admin toggle) maps to hidden.
+function resolveExperienceStatus(doc, def) {
+    if (doc) {
+        if (doc.isActive === false || doc.status === 'inactive')
+            return 'hidden';
+        if ((0, exports.isValidExperienceStatus)(doc.status))
+            return doc.status;
+    }
+    return (0, exports.isValidExperienceStatus)(def.status) ? def.status : 'active';
+}
 // Public slug 'wheel' maps to the stored GamingExperience slug
 // 'steering-wheel' (seeded in the ASTRANOVA era); accept both everywhere.
 const dbSlugFor = (slug) => slug === 'wheel' ? 'steering-wheel' : slug;

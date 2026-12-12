@@ -703,6 +703,8 @@ exports.admin.post('/bookings/quote', async (req, res, next) => {
         const hours = +durationHours || 1;
         const players = (0, experiences_1.validatePlayerCount)(req.body?.playerCount ?? 1);
         const slug = experienceSlug || experienceId || st.consoleTypeId?.slug;
+        if (experienceSlug || experienceId)
+            await (0, availability_service_1.resolveExperience)(String(slug)); // coming_soon/hidden -> 422
         const hourlyRate = slug ? await (0, experience_service_1.ratePerHourFor)(String(slug)) : (st.consoleTypeId?.pricePerHour || 0);
         const subtotal = hourlyRate * hours * players;
         let discount = 0;
@@ -733,23 +735,40 @@ exports.admin.put('/experiences/:slug', async (req, res, next) => {
         const def = (0, experiences_1.defFor)(String(req.params.slug));
         if (!def)
             return res.status(404).json({ error: 'EXPERIENCE_NOT_FOUND' });
-        const rate = +req.body?.ratePerHour;
-        if (!(rate > 0))
+        // Rate and/or status; either may be sent alone (status selector saves
+        // without touching rate). Status: active|coming_soon|maintenance|hidden.
+        const hasRate = req.body?.ratePerHour != null || req.body?.ratePerPersonPerHour != null;
+        const rate = +(req.body?.ratePerHour ?? req.body?.ratePerPersonPerHour);
+        const status = req.body?.status;
+        if (status != null && !(0, experiences_1.isValidExperienceStatus)(status))
+            return res.status(400).json({ error: 'INVALID_STATUS', message: 'status must be active, coming_soon, maintenance or hidden' });
+        if (hasRate && !(rate > 0))
             return res.status(400).json({ error: 'INVALID_RATE', message: 'ratePerHour must be greater than 0' });
-        if (def.slug === 'ps5' || def.slug === 'ps4') {
-            await models_1.ConsoleType.updateOne({ slug: def.consoleSlug }, { $set: { pricePerHour: rate } });
+        if (!hasRate && status == null)
+            return res.status(400).json({ error: 'NOTHING_TO_UPDATE', message: 'Send ratePerHour and/or status' });
+        if (hasRate) {
+            if (def.slug === 'ps5' || def.slug === 'ps4') {
+                await models_1.ConsoleType.updateOne({ slug: def.consoleSlug }, { $set: { pricePerHour: rate } });
+            }
+            else {
+                const parlor = await models_1.Parlor.findOne();
+                if (!parlor)
+                    return res.status(404).json({ error: 'PARLOR_NOT_FOUND' });
+                if (def.slug === 'wheel')
+                    parlor.wheelRate = rate;
+                else
+                    parlor.gta6Rate = rate;
+                await parlor.save();
+            }
         }
-        else {
-            const parlor = await models_1.Parlor.findOne();
-            if (!parlor)
-                return res.status(404).json({ error: 'PARLOR_NOT_FOUND' });
-            if (def.slug === 'wheel')
-                parlor.wheelRate = rate;
-            else
-                parlor.gta6Rate = rate;
-            await parlor.save();
-        }
-        await models_1.GamingExperience.updateOne({ slug: def.dbSlug }, { $set: { pricePerHourPerPersonPaise: Math.round(rate * 100) } });
+        const set = { isActive: true };
+        if (hasRate)
+            set.pricePerHourPerPersonPaise = Math.round(rate * 100);
+        if (status != null)
+            set.status = status;
+        await models_1.GamingExperience.findOneAndUpdate({ slug: def.dbSlug }, { $set: set, $setOnInsert: { name: def.name, description: def.description, sortOrder: def.sortOrder,
+                ...(hasRate ? {} : { pricePerHourPerPersonPaise: def.defaultRatePerHour * 100 }),
+                ...(status == null ? { status: def.status } : {}) } }, { upsert: true, new: true });
         const rows = await (0, experience_service_1.listExperiences)(true);
         ok(res, rows.find((r) => r.slug === def.slug));
     }

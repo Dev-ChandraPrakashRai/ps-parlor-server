@@ -21,3 +21,25 @@ describe('batched availability intervalFree',()=>{
  it('blocks overlapping ranges',()=>{expect(intervalFree(busy,660,780)).toBe(false);expect(intervalFree(busy,780,900)).toBe(false);expect(intervalFree(busy,720,840)).toBe(false);});
  it('allows touching/adjacent ranges',()=>{expect(intervalFree(busy,600,720)).toBe(true);expect(intervalFree(busy,840,960)).toBe(true);expect(intervalFree([],720,840)).toBe(true);});
 });
+
+import {resolveExperienceStatus,isValidExperienceStatus,defFor} from '../src/config/experiences';
+describe('experience status control',()=>{
+  it('DB status authoritative over config default (GTA6 can activate, PS5 can coming_soon)',()=>{
+    expect(resolveExperienceStatus({status:'active',isActive:true},defFor('gta6')!)).toBe('active');
+    expect(resolveExperienceStatus({status:'coming_soon',isActive:true},defFor('ps5')!)).toBe('coming_soon');
+    expect(resolveExperienceStatus({status:'hidden',isActive:true},defFor('wheel')!)).toBe('hidden');
+  });
+  it('config default only when no doc; legacy inactive/isActive=false = hidden',()=>{
+    expect(resolveExperienceStatus(null,defFor('gta6')!)).toBe('coming_soon');
+    expect(resolveExperienceStatus(null,defFor('ps5')!)).toBe('active');
+    expect(resolveExperienceStatus({status:'inactive',isActive:true},defFor('ps5')!)).toBe('hidden');
+    expect(resolveExperienceStatus({status:'active',isActive:false},defFor('ps5')!)).toBe('hidden');
+  });
+  it('validates status enum',()=>{
+    expect(isValidExperienceStatus('hidden')).toBe(true);
+    expect(isValidExperienceStatus('maintenance')).toBe(true);
+    expect(resolveExperienceStatus({status:'maintenance',isActive:true},defFor('ps5')!)).toBe('maintenance');
+    expect(isValidExperienceStatus('inactive')).toBe(false);
+    expect(isValidExperienceStatus('bogus')).toBe(false);
+  });
+});

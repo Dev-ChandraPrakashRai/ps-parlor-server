@@ -15,6 +15,22 @@ export const EXPERIENCE_DEFS=[
  {slug:'wheel',dbSlug:'steering-wheel',name:'Steering Wheel Racing',consoleSlug:'ps5',defaultRatePerHour:150,status:'active',description:'Racing rig with steering wheel (Station 1)',sortOrder:4},
 ] as const;
 export type ExperienceSlug=typeof EXPERIENCE_DEFS[number]['slug'];
+// Owner-controlled visibility (admin Experiences page): active = bookable,
+// coming_soon/maintenance = shown with badge, not bookable, hidden = removed from user
+// app entirely. DB doc status is authoritative; def.status is only the
+// default when no doc exists yet (GTA6 defaults coming_soon, owner can
+// activate it from admin).
+export const EXPERIENCE_STATUSES=['active','coming_soon','maintenance','hidden'] as const;
+export type ExperienceStatus=typeof EXPERIENCE_STATUSES[number];
+export const isValidExperienceStatus=(v:any):v is ExperienceStatus=>EXPERIENCE_STATUSES.includes(v);
+// Legacy 'inactive' (old admin toggle) maps to hidden.
+export function resolveExperienceStatus(doc:any,def:{status:string}):ExperienceStatus{
+ if(doc){
+  if(doc.isActive===false||doc.status==='inactive') return 'hidden';
+  if(isValidExperienceStatus(doc.status)) return doc.status;
+ }
+ return isValidExperienceStatus(def.status)?def.status:'active';
+}
 // Public slug 'wheel' maps to the stored GamingExperience slug
 // 'steering-wheel' (seeded in the ASTRANOVA era); accept both everywhere.
 export const dbSlugFor=(slug:string)=>slug==='wheel'?'steering-wheel':slug;

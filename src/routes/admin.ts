@@ -1,10 +1,10 @@
 import {Router} from 'express'; import {hashPassword} from '../utils/password'; import crypto from 'crypto'; import {Types} from 'mongoose';
 import {User,Parlor,ConsoleType,GamingStation,Game,Booking,Payment,Coupon,GamingExperience} from '../models';
 import {env} from '../config/env';
-import {createHold} from '../services/availability.service';
+import {createHold,resolveExperience} from '../services/availability.service';
 import {createBookingFromHold,cancelBooking,reschedule,quoteBooking} from '../services/booking.service';
 import {listExperiences,ratePerHourFor} from '../services/experience.service';
-import {dbSlugFor,defFor,validatePlayerCount} from '../config/experiences';
+import {dbSlugFor,defFor,validatePlayerCount,isValidExperienceStatus} from '../config/experiences';
 import {notify} from '../services/notification.service';
 import {toMinutes,toHHMM} from '../utils/time';
 import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
@@ -342,6 +342,7 @@ admin.post('/bookings/quote',async(req,res,next)=>{try{
   if(!st) return res.status(404).json({error:'STATION_NOT_FOUND'});
   const hours=+durationHours||1; const players=validatePlayerCount(req.body?.playerCount??1);
   const slug=experienceSlug||experienceId||st.consoleTypeId?.slug;
+  if(experienceSlug||experienceId) await resolveExperience(String(slug)); // coming_soon/hidden -> 422
   const hourlyRate=slug?await ratePerHourFor(String(slug)):(st.consoleTypeId?.pricePerHour||0);
   const subtotal=hourlyRate*hours*players; let discount=0;
   if(couponCode){ const c:any=await Coupon.findOne({code:String(couponCode).toUpperCase(),active:true}); if(c){ discount=c.type==='percent'?Math.min(Math.round(subtotal*c.value/100),c.maxDiscount||Infinity):c.value; discount=Math.min(discount,subtotal); } }
@@ -355,16 +356,32 @@ admin.get('/experiences',async(_req,res,next)=>{try{ ok(res,await listExperience
 admin.put('/experiences/:slug',async(req,res,next)=>{try{
   const def=defFor(String(req.params.slug));
   if(!def) return res.status(404).json({error:'EXPERIENCE_NOT_FOUND'});
-  const rate=+req.body?.ratePerHour;
-  if(!(rate>0)) return res.status(400).json({error:'INVALID_RATE',message:'ratePerHour must be greater than 0'});
-  if(def.slug==='ps5'||def.slug==='ps4'){
-    await ConsoleType.updateOne({slug:def.consoleSlug},{$set:{pricePerHour:rate}});
-  }else{
-    const parlor:any=await Parlor.findOne(); if(!parlor) return res.status(404).json({error:'PARLOR_NOT_FOUND'});
-    if(def.slug==='wheel') parlor.wheelRate=rate; else parlor.gta6Rate=rate;
-    await parlor.save();
+  // Rate and/or status; either may be sent alone (status selector saves
+  // without touching rate). Status: active|coming_soon|maintenance|hidden.
+  const hasRate=req.body?.ratePerHour!=null||req.body?.ratePerPersonPerHour!=null;
+  const rate=+(req.body?.ratePerHour??req.body?.ratePerPersonPerHour);
+  const status=req.body?.status;
+  if(status!=null&&!isValidExperienceStatus(status))
+    return res.status(400).json({error:'INVALID_STATUS',message:'status must be active, coming_soon, maintenance or hidden'});
+  if(hasRate&&!(rate>0)) return res.status(400).json({error:'INVALID_RATE',message:'ratePerHour must be greater than 0'});
+  if(!hasRate&&status==null) return res.status(400).json({error:'NOTHING_TO_UPDATE',message:'Send ratePerHour and/or status'});
+  if(hasRate){
+    if(def.slug==='ps5'||def.slug==='ps4'){
+      await ConsoleType.updateOne({slug:def.consoleSlug},{$set:{pricePerHour:rate}});
+    }else{
+      const parlor:any=await Parlor.findOne(); if(!parlor) return res.status(404).json({error:'PARLOR_NOT_FOUND'});
+      if(def.slug==='wheel') parlor.wheelRate=rate; else parlor.gta6Rate=rate;
+      await parlor.save();
+    }
   }
-  await GamingExperience.updateOne({slug:def.dbSlug},{$set:{pricePerHourPerPersonPaise:Math.round(rate*100)}});
+  const set:any={isActive:true};
+  if(hasRate) set.pricePerHourPerPersonPaise=Math.round(rate*100);
+  if(status!=null) set.status=status;
+  await GamingExperience.findOneAndUpdate({slug:def.dbSlug},
+    {$set:set,$setOnInsert:{name:def.name,description:def.description,sortOrder:def.sortOrder,
+      ...(hasRate?{}:{pricePerHourPerPersonPaise:def.defaultRatePerHour*100}),
+      ...(status==null?{status:def.status}:{})}},
+    {upsert:true,new:true});
   const rows=await listExperiences(true);
   ok(res,rows.find((r:any)=>r.slug===def.slug));
 }catch(e){next(e)}});
