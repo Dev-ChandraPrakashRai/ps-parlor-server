@@ -15,6 +15,8 @@ compatibility_flags = ["nodejs_compat"]
 [vars]
 HOLD_MINUTES = "10"
 CORS_ORIGIN = "*"
+GOOGLE_CLIENT_ID = "784612507365-udre6ctam5tvq2hiknuumkb723pr3bsm.apps.googleusercontent.com"
+SITE_URL = "https://novyx.novyx-gaming.workers.dev"
 
 # Static user app (/) + admin app (/admin/) from server/public.
 # Only API/health hit the Worker first; asset requests are free/unlimited.
