@@ -114,6 +114,10 @@ export default {
     if (url.pathname.startsWith('/api/') || url.pathname === '/health') {
       return doStub(env).fetch(request);
     }
+    // /admin (no slash) must open the ADMIN app, not user SPA fallback.
+    if (url.pathname === '/admin') {
+      return Response.redirect(new URL('/admin/', url), 308);
+    }
     // Workers Assets serves real files; anything else is an SPA route.
     const asset = await env.ASSETS.fetch(request);
     if (asset.status !== 404) return asset;

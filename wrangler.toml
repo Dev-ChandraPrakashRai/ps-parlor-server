@@ -21,7 +21,7 @@ CORS_ORIGIN = "*"
 [assets]
 directory = "public"
 binding = "ASSETS"
-run_worker_first = ["/api/*", "/health"]
+run_worker_first = ["/api/*", "/health", "/admin"]
 # Default html_handling 307-redirects unknown SPA routes to / instead of
 # 404ing; "none" lets the Worker do proper SPA fallback (mirrors netlify.toml).
 html_handling = "none"
