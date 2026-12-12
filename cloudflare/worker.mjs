@@ -113,7 +113,7 @@ export class NovyxServer {
 }
 
 function doStub(env) {
-  return env.NOVYX_SERVER.get(env.NOVYX_SERVER.idFromName('novyx-v2'));
+  return env.NOVYX_SERVER.get(env.NOVYX_SERVER.idFromName('novyx-v3'));
 }
 
 export default {
