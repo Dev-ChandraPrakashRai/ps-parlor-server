@@ -5,7 +5,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.api = void 0;
 const express_1 = require("express");
-const bcryptjs_1 = __importDefault(require("bcryptjs"));
+const password_1 = require("../utils/password");
 const crypto_1 = __importDefault(require("crypto"));
 const razorpay_1 = __importDefault(require("razorpay"));
 const qrcode_1 = __importDefault(require("qrcode"));
@@ -27,7 +27,7 @@ exports.api.post('/auth/register', async (req, res, next) => { try {
     const b = reg.parse(req.body);
     if (await models_1.User.findOne({ phone: b.phone }))
         return res.status(409).json({ error: 'PHONE_EXISTS' });
-    const u = await models_1.User.create({ name: b.name, phone: b.phone, phoneSet: true, email: b.email || undefined, passwordHash: await bcryptjs_1.default.hash(b.password, 12) });
+    const u = await models_1.User.create({ name: b.name, phone: b.phone, phoneSet: true, email: b.email || undefined, passwordHash: await (0, password_1.hashPassword)(b.password) });
     ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 }
 catch (e) {
@@ -40,7 +40,7 @@ async function placeholderPhone(email) { let base = '9' + Array.from(crypto_1.de
     phone = base.slice(0, 9) + String(n % 10);
 } return phone; }
 async function findOrCreateEmailUser(email, name, age, avatar) { let u = await models_1.User.findOne({ email }); if (!u) {
-    u = await models_1.User.create({ name: name || email.split('@')[0], phone: await placeholderPhone(email), email, age: age || undefined, avatar, passwordHash: await bcryptjs_1.default.hash(crypto_1.default.randomBytes(16).toString('hex'), 12), role: 'customer' });
+    u = await models_1.User.create({ name: name || email.split('@')[0], phone: await placeholderPhone(email), email, age: age || undefined, avatar, passwordHash: await (0, password_1.hashPassword)(crypto_1.default.randomBytes(16).toString('hex')), role: 'customer' });
 }
 else {
     if (name && u.name !== name)
@@ -64,7 +64,7 @@ exports.api.post('/auth/email-otp/request', async (req, res, next) => { try {
     if (!env_1.env.smtpUser || !env_1.env.smtpPass)
         return res.status(503).json({ error: 'CONFIG_MISSING', message: 'Email OTP is not configured on the server yet (needs a free Gmail App Password in SMTP_USER/SMTP_PASS). Use password login or Demo login to test.' });
     const code = String(Math.floor(100000 + Math.random() * 900000));
-    await models_1.Otp.create({ email, codeHash: await bcryptjs_1.default.hash(code, 10), expiresAt: new Date(Date.now() + 10 * 60000), purpose: 'email-login' });
+    await models_1.Otp.create({ email, codeHash: await (0, password_1.hashPassword)(code), expiresAt: new Date(Date.now() + 10 * 60000), purpose: 'email-login' });
     const nodemailer = require('nodemailer');
     const t = nodemailer.createTransport({ service: 'gmail', auth: { user: env_1.env.smtpUser, pass: env_1.env.smtpPass } });
     await t.sendMail({ from: `"NOVYX" <${env_1.env.smtpUser}>`, to: email, subject: 'Your NOVYX login OTP', text: `Your OTP is ${code}. It is valid for 10 minutes. Do not share it.` });
@@ -76,7 +76,7 @@ catch (e) {
 exports.api.post('/auth/email-otp/verify', async (req, res, next) => { try {
     const email = zod_1.z.string().email().parse(req.body.email);
     const o = await models_1.Otp.findOne({ email, purpose: 'email-login' }).sort({ createdAt: -1 });
-    if (!o || o.expiresAt < new Date() || !(await bcryptjs_1.default.compare(String(req.body.otp || ''), o.codeHash)))
+    if (!o || o.expiresAt < new Date() || !(await (0, password_1.verifyPassword)(String(req.body.otp || ''), o.codeHash)))
         return res.status(400).json({ error: 'OTP_INVALID', message: 'OTP is wrong or expired' });
     await models_1.Otp.deleteMany({ email, purpose: 'email-login' });
     const u = await findOrCreateEmailUser(email, req.body.name, req.body.age ? +req.body.age : undefined);
@@ -105,7 +105,7 @@ catch (e) {
 exports.api.post('/auth/login', async (req, res, next) => { try {
     const { identifier, password } = req.body;
     const u = await models_1.User.findOne({ $or: [{ phone: identifier }, { email: identifier }] });
-    if (!u || !(await bcryptjs_1.default.compare(password || '', u.passwordHash)))
+    if (!u || !(await (0, password_1.verifyPassword)(password || '', u.passwordHash)))
         return res.status(401).json({ error: 'INVALID_CREDENTIALS', message: 'Wrong credentials' });
     ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 }
@@ -133,18 +133,18 @@ exports.api.post('/auth/otp/request', async (req, res) => {
     if (!env_1.env.smsKey)
         return res.status(503).json({ error: 'CONFIG_MISSING', message: 'SMS provider not configured (set SMS_PROVIDER_KEY). Phone OTP is disabled until then.' });
     const code = String(Math.floor(100000 + Math.random() * 900000));
-    await models_1.Otp.create({ phone: req.body.phone, codeHash: await bcryptjs_1.default.hash(code, 10), expiresAt: new Date(Date.now() + 5 * 60000), purpose: 'login' }); // Provider send would go here using SMS_PROVIDER_KEY; code is never returned to client in production.
+    await models_1.Otp.create({ phone: req.body.phone, codeHash: await (0, password_1.hashPassword)(code), expiresAt: new Date(Date.now() + 5 * 60000), purpose: 'login' }); // Provider send would go here using SMS_PROVIDER_KEY; code is never returned to client in production.
     res.json({ data: { sent: true, expiresInSec: 300 } });
 });
 exports.api.post('/auth/forgot-password', async (req, res) => { const u = await models_1.User.findOne({ $or: [{ phone: req.body.identifier }, { email: req.body.identifier }] }); if (!u)
     return ok(res, { sent: true }); if (!env_1.env.smsKey)
-    return res.status(503).json({ error: 'CONFIG_MISSING', message: 'OTP provider not configured' }); const code = String(Math.floor(100000 + Math.random() * 900000)); await models_1.Otp.create({ phone: u.phone, codeHash: await bcryptjs_1.default.hash(code, 10), expiresAt: new Date(Date.now() + 10 * 60000), purpose: 'reset' }); ok(res, { sent: true }); });
+    return res.status(503).json({ error: 'CONFIG_MISSING', message: 'OTP provider not configured' }); const code = String(Math.floor(100000 + Math.random() * 900000)); await models_1.Otp.create({ phone: u.phone, codeHash: await (0, password_1.hashPassword)(code), expiresAt: new Date(Date.now() + 10 * 60000), purpose: 'reset' }); ok(res, { sent: true }); });
 exports.api.post('/auth/reset-password', async (req, res, next) => { try {
     const o = await models_1.Otp.findOne({ phone: req.body.phone, purpose: 'reset' }).sort({ createdAt: -1 });
-    if (!o || o.expiresAt < new Date() || !(await bcryptjs_1.default.compare(req.body.otp, o.codeHash)))
+    if (!o || o.expiresAt < new Date() || !(await (0, password_1.verifyPassword)(req.body.otp, o.codeHash)))
         return res.status(400).json({ error: 'OTP_INVALID' });
     const u = await models_1.User.findOne({ phone: req.body.phone });
-    u.passwordHash = await bcryptjs_1.default.hash(zod_1.z.string().min(8).parse(req.body.password), 12);
+    u.passwordHash = await (0, password_1.hashPassword)(zod_1.z.string().min(8).parse(req.body.password));
     await u.save();
     ok(res, { reset: true });
 }

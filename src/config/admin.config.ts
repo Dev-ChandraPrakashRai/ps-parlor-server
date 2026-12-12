@@ -8,7 +8,7 @@
 //   Admin ID: admin
 //   Password: GamerParlor@123
 export const ADMIN_ID = 'admin';
-export const ADMIN_PASSWORD_HASH = '$2a$12$Qipt1KFY5UGtcltu.sbAGuFucbU216I0.3ArezEYYUwyDOmtycAc2';
+export const ADMIN_PASSWORD_HASH = 'pbkdf2$100000$8NeHuuGLY6qt9zFd7TS35w==$zGxlOMEEmSDOOk/GgMyyJMTn13FhvpOD3VbsfoY0lEQ=';
 export const ADMIN_CREDENTIAL_VERSION = 1;
 export const ADMIN_SESSION_ABSOLUTE_MS = 12 * 60 * 60 * 1000; // 12 hours
 export const ADMIN_SESSION_IDLE_MS = 2 * 60 * 60 * 1000; // 2 hours idle

@@ -5,7 +5,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.admin = void 0;
 const express_1 = require("express");
-const bcryptjs_1 = __importDefault(require("bcryptjs"));
+const password_1 = require("../utils/password");
 const crypto_1 = __importDefault(require("crypto"));
 const mongoose_1 = require("mongoose");
 const models_1 = require("../models");
@@ -236,7 +236,7 @@ exports.admin.post('/walkin-bookings', async (req, res, next) => {
         const norm = digits.length > 10 ? digits.slice(-10) : digits;
         let user = await models_1.User.findOne({ phone: norm });
         if (!user)
-            user = await models_1.User.create({ name, phone: norm, email: email || undefined, passwordHash: await bcryptjs_1.default.hash(crypto_1.default.randomBytes(16).toString('hex'), 12), role: 'customer' });
+            user = await models_1.User.create({ name, phone: norm, email: email || undefined, passwordHash: await (0, password_1.hashPassword)(crypto_1.default.randomBytes(16).toString('hex')), role: 'customer' });
         const sMin = startMin != null ? +startMin : (0, time_1.toMinutes)(String(start));
         const eMin = endMin != null ? +endMin : (end ? (0, time_1.toMinutes)(String(end)) : sMin + (+durationHours || 1) * 60);
         let gIds = gameIds;

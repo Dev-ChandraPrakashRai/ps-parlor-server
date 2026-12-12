@@ -14,7 +14,7 @@ exports.adminActivity = adminActivity;
 exports.adminLogout = adminLogout;
 exports.requireAdmin = requireAdmin;
 const crypto_1 = __importDefault(require("crypto"));
-const bcryptjs_1 = __importDefault(require("bcryptjs"));
+const password_1 = require("../utils/password");
 const models_1 = require("../models");
 const admin_config_1 = require("../config/admin.config");
 const sha = (s) => crypto_1.default.createHash('sha256').update(s).digest('hex');
@@ -41,7 +41,7 @@ async function adminLogin(req, res) {
     if (loginBlocked(key))
         return res.status(429).json({ data: null, error: { code: 'TOO_MANY_ATTEMPTS', message: 'Too many failed attempts. Try again after 15 minutes.' } });
     const okId = String(adminId || '') === admin_config_1.ADMIN_ID;
-    const okPw = okId && await bcryptjs_1.default.compare(String(password || ''), admin_config_1.ADMIN_PASSWORD_HASH);
+    const okPw = okId && await (0, password_1.verifyPassword)(String(password || ''), admin_config_1.ADMIN_PASSWORD_HASH);
     if (!okPw) {
         loginFailed(key);
         return res.status(401).json({ data: null, error: { code: 'INVALID_CREDENTIALS', message: 'Wrong Admin ID or password' } });

@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import bcrypt from 'bcryptjs';
+import {verifyPassword} from '../utils/password';
 import {AdminSession} from '../models';
 import {ADMIN_ID,ADMIN_PASSWORD_HASH,ADMIN_CREDENTIAL_VERSION,ADMIN_SESSION_ABSOLUTE_MS,ADMIN_SESSION_IDLE_MS} from '../config/admin.config';
 
@@ -22,7 +22,7 @@ export async function adminLogin(req:any,res:any){
   const key=`${req.ip||''}:${String(adminId||'')}`;
   if(loginBlocked(key)) return res.status(429).json({data:null,error:{code:'TOO_MANY_ATTEMPTS',message:'Too many failed attempts. Try again after 15 minutes.'}});
   const okId=String(adminId||'')===ADMIN_ID;
-  const okPw=okId&&await bcrypt.compare(String(password||''),ADMIN_PASSWORD_HASH);
+  const okPw=okId&&await verifyPassword(String(password||''),ADMIN_PASSWORD_HASH);
   if(!okPw){ loginFailed(key); return res.status(401).json({data:null,error:{code:'INVALID_CREDENTIALS',message:'Wrong Admin ID or password'}}); }
   loginSucceeded(key);
   const token=crypto.randomBytes(32).toString('hex');

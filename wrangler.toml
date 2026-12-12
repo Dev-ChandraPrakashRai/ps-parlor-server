@@ -1,0 +1,45 @@
+# NOVYX — Cloudflare Workers deployment (free plan, no card).
+# Build first:  npm run build        (compiles src/ -> dist/, worker imports dist/)
+# Deploy:       npx wrangler deploy
+# Secrets (never commit values; set once per account):
+#   npx wrangler secret put MONGO_URI
+#   npx wrangler secret put JWT_SECRET
+#   npx wrangler secret put JWT_REFRESH_SECRET
+# Optional secrets when configured: GOOGLE_CLIENT_ID, WHATSAPP_TOKEN,
+# WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_VERIFY_TOKEN, SMTP_USER, SMTP_PASS.
+name = "novyx"
+main = "cloudflare/worker.mjs"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+HOLD_MINUTES = "10"
+CORS_ORIGIN = "*"
+
+# Static user app (/) + admin app (/admin/) from server/public.
+# Only API/health hit the Worker first; asset requests are free/unlimited.
+[assets]
+directory = "public"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/health"]
+# Default html_handling 307-redirects unknown SPA routes to / instead of
+# 404ing; "none" lets the Worker do proper SPA fallback (mirrors netlify.toml).
+html_handling = "none"
+
+# Single Durable Object instance hosts Express+Mongoose (warm Mongo
+# connection + correct in-memory booking lock). SQLite-backed = free plan.
+[[durable_objects.bindings]]
+name = "NOVYX_SERVER"
+class_name = "NovyxServer"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NovyxServer"]
+
+# Hold expiry (replaces local 30s setInterval).
+[triggers]
+crons = ["* * * * *"]
+
+# iconv-lite (via body-parser) crashes workerd; app only parses UTF-8 JSON.
+[alias]
+"iconv-lite" = "./cloudflare/iconv-stub.mjs"

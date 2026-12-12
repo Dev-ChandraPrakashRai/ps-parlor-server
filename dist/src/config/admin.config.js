@@ -11,7 +11,7 @@ exports.ADMIN_SESSION_IDLE_MS = exports.ADMIN_SESSION_ABSOLUTE_MS = exports.ADMI
 //   Admin ID: admin
 //   Password: GamerParlor@123
 exports.ADMIN_ID = 'admin';
-exports.ADMIN_PASSWORD_HASH = '$2a$12$Qipt1KFY5UGtcltu.sbAGuFucbU216I0.3ArezEYYUwyDOmtycAc2';
+exports.ADMIN_PASSWORD_HASH = 'pbkdf2$100000$8NeHuuGLY6qt9zFd7TS35w==$zGxlOMEEmSDOOk/GgMyyJMTn13FhvpOD3VbsfoY0lEQ=';
 exports.ADMIN_CREDENTIAL_VERSION = 1;
 exports.ADMIN_SESSION_ABSOLUTE_MS = 12 * 60 * 60 * 1000; // 12 hours
 exports.ADMIN_SESSION_IDLE_MS = 2 * 60 * 60 * 1000; // 2 hours idle

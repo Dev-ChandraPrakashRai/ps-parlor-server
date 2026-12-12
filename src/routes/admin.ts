@@ -1,4 +1,4 @@
-import {Router} from 'express'; import bcrypt from 'bcryptjs'; import crypto from 'crypto'; import {Types} from 'mongoose';
+import {Router} from 'express'; import {hashPassword} from '../utils/password'; import crypto from 'crypto'; import {Types} from 'mongoose';
 import {User,Parlor,ConsoleType,GamingStation,Game,Booking,Payment,Coupon,GamingExperience} from '../models';
 import {env} from '../config/env';
 import {createHold} from '../services/availability.service';
@@ -132,7 +132,7 @@ admin.post('/walkin-bookings',async(req,res,next)=>{try{
   if(!name||!phone||!stationId||!date||(start==null&&startMin==null)) return res.status(400).json({error:'MISSING_FIELDS',message:'name, phone, stationId, date and start are required'});
   const digits=String(phone).replace(/\D/g,''); const norm=digits.length>10?digits.slice(-10):digits;
   let user:any=await User.findOne({phone:norm});
-  if(!user) user=await User.create({name,phone:norm,email:email||undefined,passwordHash:await bcrypt.hash(crypto.randomBytes(16).toString('hex'),12),role:'customer'});
+  if(!user) user=await User.create({name,phone:norm,email:email||undefined,passwordHash:await hashPassword(crypto.randomBytes(16).toString('hex')),role:'customer'});
   const sMin=startMin!=null?+startMin:toMinutes(String(start));
   const eMin=endMin!=null?+endMin:(end?toMinutes(String(end)):sMin+(+durationHours||1)*60);
   let gIds=gameIds;
@@ -228,7 +228,7 @@ admin.get('/customers/:id',async(req,res,next)=>{try{
 // The customer app reads the same collection via GET /api/offers.
 function couponRoutes(path:string,kind:string,match:any){
   admin.get(path,async(_req,res,next)=>{try{ ok(res,await Coupon.find(match).sort({createdAt:-1})); }catch(e){next(e)}});
-  admin.post(path,async(req,res,next)=>{try{ const c=await Coupon.create(couponFields(req.body||{},kind)); ok(res,c); }catch(e){next(e)}});
+  admin.post(path,async(req,res,next)=>{try{ const c=await Coupon.create(couponFields(req.body||{},kind) as any); ok(res,c); }catch(e){next(e)}});
   admin.put(`${path}/:id`,async(req,res,next)=>{try{
     const c:any=await Coupon.findById(req.params.id); if(!c) return res.status(404).json({error:'NOT_FOUND'});
     const f=couponFields(req.body||{},kind); for(const k of Object.keys(f)) if((f as any)[k]!==undefined) c[k]=(f as any)[k];
