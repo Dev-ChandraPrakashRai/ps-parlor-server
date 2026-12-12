@@ -325,11 +325,16 @@ exports.admin.post('/stations/:id/status', async (req, res, next) => {
         if (!st)
             return res.status(404).json({ error: 'NOT_FOUND' });
         const { status, maintenance } = req.body || {};
-        if (status === 'maintenance')
+        if (status === 'maintenance') {
+            st.status = 'maintenance';
             st.maintenance = true;
+        }
         else if (status === 'active') {
             st.status = 'active';
             st.maintenance = false;
+        }
+        else if (status === 'hidden') {
+            st.status = 'hidden';
         }
         else if (status === 'inactive') {
             st.status = 'inactive';
@@ -730,11 +735,74 @@ exports.admin.get('/experiences', async (_req, res, next) => { try {
 catch (e) {
     next(e);
 } });
+exports.admin.post('/experiences', async (req, res, next) => {
+    try {
+        const b = req.body || {};
+        const name = String(b.name || '').trim();
+        const rate = +(b.ratePerHour ?? b.ratePerPersonPerHour);
+        const status = b.status || 'active';
+        const consoleSlug = ['ps4', 'ps5', 'any'].includes(b.consoleSlug) ? b.consoleSlug : 'any';
+        if (!name)
+            return res.status(400).json({ error: 'NAME_REQUIRED', message: 'Card ka naam dalo' });
+        if (!(rate > 0))
+            return res.status(400).json({ error: 'INVALID_RATE', message: 'Rate 0 se zyada hona chahiye' });
+        if (!(0, experiences_1.isValidExperienceStatus)(status))
+            return res.status(400).json({ error: 'INVALID_STATUS' });
+        let slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'card';
+        if ((0, experiences_1.defFor)(slug) || await models_1.GamingExperience.findOne({ slug }))
+            slug = slug + '-' + Date.now().toString(36);
+        const doc = await models_1.GamingExperience.create({ name, slug, description: String(b.description || ''), pricePerHourPerPersonPaise: Math.round(rate * 100), status, consoleSlug, custom: true, isActive: true, sortOrder: 50, minPlayers: 1, maxPlayers: 4 });
+        const rows = await (0, experience_service_1.listExperiences)(true);
+        ok(res, rows.find((r) => r.slug === doc.slug));
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.delete('/experiences/:slug', async (req, res, next) => {
+    try {
+        const slug = String(req.params.slug);
+        if ((0, experiences_1.defFor)(slug))
+            return res.status(400).json({ error: 'BUILTIN_CARD', message: 'Ye main card hai — delete ki jagah Hidden kar do' });
+        const r = await models_1.GamingExperience.deleteOne({ slug, custom: true });
+        if (!r.deletedCount)
+            return res.status(404).json({ error: 'EXPERIENCE_NOT_FOUND' });
+        ok(res, { deleted: true, slug });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.admin.put('/experiences/:slug', async (req, res, next) => {
     try {
         const def = (0, experiences_1.defFor)(String(req.params.slug));
-        if (!def)
-            return res.status(404).json({ error: 'EXPERIENCE_NOT_FOUND' });
+        if (!def) {
+            // Custom admin card: edit name/description/rate/status/console.
+            const doc = await models_1.GamingExperience.findOne({ slug: String(req.params.slug), custom: true });
+            if (!doc)
+                return res.status(404).json({ error: 'EXPERIENCE_NOT_FOUND' });
+            const b = req.body || {};
+            if (b.status != null && !(0, experiences_1.isValidExperienceStatus)(b.status))
+                return res.status(400).json({ error: 'INVALID_STATUS' });
+            const hasRate = b.ratePerHour != null || b.ratePerPersonPerHour != null;
+            const rate = +(b.ratePerHour ?? b.ratePerPersonPerHour);
+            if (hasRate && !(rate > 0))
+                return res.status(400).json({ error: 'INVALID_RATE' });
+            if (b.name != null && String(b.name).trim())
+                doc.name = String(b.name).trim();
+            if (b.description != null)
+                doc.description = String(b.description);
+            if (hasRate)
+                doc.pricePerHourPerPersonPaise = Math.round(rate * 100);
+            if (b.status != null)
+                doc.status = b.status;
+            if (['ps4', 'ps5', 'any'].includes(b.consoleSlug))
+                doc.consoleSlug = b.consoleSlug;
+            doc.isActive = true;
+            await doc.save();
+            const rows = await (0, experience_service_1.listExperiences)(true);
+            return ok(res, rows.find((r) => r.slug === doc.slug));
+        }
         // Rate and/or status; either may be sent alone (status selector saves
         // without touching rate). Status: active|coming_soon|maintenance|hidden.
         const hasRate = req.body?.ratePerHour != null || req.body?.ratePerPersonPerHour != null;

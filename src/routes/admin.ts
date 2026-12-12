@@ -169,8 +169,9 @@ admin.put('/stations/:id',async(req,res,next)=>{try{
 admin.post('/stations/:id/status',async(req,res,next)=>{try{
   const st:any=await GamingStation.findById(req.params.id); if(!st) return res.status(404).json({error:'NOT_FOUND'});
   const {status,maintenance}=req.body||{};
-  if(status==='maintenance') st.maintenance=true;
+  if(status==='maintenance'){ st.status='maintenance'; st.maintenance=true; }
   else if(status==='active'){ st.status='active'; st.maintenance=false; }
+  else if(status==='hidden'){ st.status='hidden'; }
   else if(status==='inactive'){ st.status='inactive'; }
   if(maintenance!==undefined) st.maintenance=!!maintenance;
   await st.save(); ok(res,await GamingStation.findById(st._id).populate('consoleTypeId'));
@@ -353,9 +354,47 @@ admin.post('/bookings/quote',async(req,res,next)=>{try{
 // PS5/PS4 rate edits write ConsoleType.pricePerHour; wheel/GTA6 write the
 // parlor doc (wheelRate/gta6Rate). GamingExperience paise is kept in sync.
 admin.get('/experiences',async(_req,res,next)=>{try{ ok(res,await listExperiences(true)); }catch(e){next(e)}});
+admin.post('/experiences',async(req,res,next)=>{try{
+  const b=req.body||{}; const name=String(b.name||'').trim();
+  const rate=+(b.ratePerHour??b.ratePerPersonPerHour);
+  const status=b.status||'active';
+  const consoleSlug=['ps4','ps5','any'].includes(b.consoleSlug)?b.consoleSlug:'any';
+  if(!name) return res.status(400).json({error:'NAME_REQUIRED',message:'Card ka naam dalo'});
+  if(!(rate>0)) return res.status(400).json({error:'INVALID_RATE',message:'Rate 0 se zyada hona chahiye'});
+  if(!isValidExperienceStatus(status)) return res.status(400).json({error:'INVALID_STATUS'});
+  let slug=name.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')||'card';
+  if(defFor(slug)||await GamingExperience.findOne({slug})) slug=slug+'-'+Date.now().toString(36);
+  const doc=await GamingExperience.create({name,slug,description:String(b.description||''),pricePerHourPerPersonPaise:Math.round(rate*100),status,consoleSlug,custom:true,isActive:true,sortOrder:50,minPlayers:1,maxPlayers:4});
+  const rows=await listExperiences(true);
+  ok(res,rows.find((r:any)=>r.slug===doc.slug));
+}catch(e){next(e)}});
+admin.delete('/experiences/:slug',async(req,res,next)=>{try{
+  const slug=String(req.params.slug);
+  if(defFor(slug)) return res.status(400).json({error:'BUILTIN_CARD',message:'Ye main card hai — delete ki jagah Hidden kar do'});
+  const r=await GamingExperience.deleteOne({slug,custom:true});
+  if(!r.deletedCount) return res.status(404).json({error:'EXPERIENCE_NOT_FOUND'});
+  ok(res,{deleted:true,slug});
+}catch(e){next(e)}});
 admin.put('/experiences/:slug',async(req,res,next)=>{try{
   const def=defFor(String(req.params.slug));
-  if(!def) return res.status(404).json({error:'EXPERIENCE_NOT_FOUND'});
+  if(!def){
+    // Custom admin card: edit name/description/rate/status/console.
+    const doc:any=await GamingExperience.findOne({slug:String(req.params.slug),custom:true});
+    if(!doc) return res.status(404).json({error:'EXPERIENCE_NOT_FOUND'});
+    const b=req.body||{};
+    if(b.status!=null&&!isValidExperienceStatus(b.status)) return res.status(400).json({error:'INVALID_STATUS'});
+    const hasRate=b.ratePerHour!=null||b.ratePerPersonPerHour!=null;
+    const rate=+(b.ratePerHour??b.ratePerPersonPerHour);
+    if(hasRate&&!(rate>0)) return res.status(400).json({error:'INVALID_RATE'});
+    if(b.name!=null&&String(b.name).trim()) doc.name=String(b.name).trim();
+    if(b.description!=null) doc.description=String(b.description);
+    if(hasRate) doc.pricePerHourPerPersonPaise=Math.round(rate*100);
+    if(b.status!=null) doc.status=b.status;
+    if(['ps4','ps5','any'].includes(b.consoleSlug)) doc.consoleSlug=b.consoleSlug;
+    doc.isActive=true; await doc.save();
+    const rows=await listExperiences(true);
+    return ok(res,rows.find((r:any)=>r.slug===doc.slug));
+  }
   // Rate and/or status; either may be sent alone (status selector saves
   // without touching rate). Status: active|coming_soon|maintenance|hidden.
   const hasRate=req.body?.ratePerHour!=null||req.body?.ratePerPersonPerHour!=null;

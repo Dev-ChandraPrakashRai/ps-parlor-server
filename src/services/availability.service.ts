@@ -41,7 +41,7 @@ export async function stationsAvailability(opts:{parlorId:string;date:string;ran
  const {parlorId,date,ranges,exp}=opts; const players=opts.players||1; const wantedGames=opts.wantedGames||[];
  const [parlor,sts]:any[]=await Promise.all([
   Parlor.findById(parlorId),
-  GamingStation.find({parlorId,status:'active'}).populate('consoleTypeId'),
+  GamingStation.find({parlorId,status:{$ne:'hidden'}}).populate('consoleTypeId'),
  ]);
  if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
  const busyMap=await busyByStation(sts.map((s:any)=>String(s._id)),date);
@@ -52,12 +52,13 @@ export async function stationsAvailability(opts:{parlorId:string;date:string;ran
   const inRange=daySlots.filter(x=>x.startMin>=r.startMin&&x.endMin<=r.endMin);
   byStart[r.start]=sts.map((s:any)=>{
    let compatible=true;
-   if(exp){ if(!stationSupportsExperience(exp.slug,s)) compatible=false;
+   if(exp){ if(!stationSupportsExperience(exp.slug,s,exp)) compatible=false;
      if(players>Math.min(exp.maxPlayers||4,s.capacity||4)) compatible=false;
      if(wantedGames.length&&(exp.compatibleGameIds||[]).length){ const okIds=new Set((exp.compatibleGameIds||[]).map(String)); if(wantedGames.some(id=>!okIds.has(id))) compatible=false; } }
    const busy=busyMap.get(String(s._id))||[];
    const free=inRange.every(x=>!x.past&&intervalFree(busy,x.startMin,x.endMin));
-   return {station:s,available:compatible&&free&&!s.maintenance,compatible};
+   const stStatus=s.maintenance||s.status==='maintenance'?'maintenance':s.status;
+   return {station:s,stationStatus:stStatus,available:compatible&&free&&stStatus==='active',compatible};
   });
  }
  return byStart;
@@ -82,7 +83,7 @@ export async function validateExperienceForStation(exp:any,stationId:string,play
  if(exp){
    // PS5 experience -> PS5 station, PS4 -> PS4 station, Steering Wheel ->
    // PS5 station with the steering-wheel equipment flag (Station 1).
-   if(!stationSupportsExperience(exp.slug,st)) throw Object.assign(new Error('Ye station is experience ke liye compatible nahi hai'),{status:422,code:'STATION_INCOMPATIBLE'});
+   if(!stationSupportsExperience(exp.slug,st,exp)) throw Object.assign(new Error('Ye station is experience ke liye compatible nahi hai'),{status:422,code:'STATION_INCOMPATIBLE'});
    const maxP=Math.min(exp.maxPlayers||4,st.capacity||4);
    if(playerCount<(exp.minPlayers||1)||playerCount>maxP) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${maxP} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
    if(gameIds.length&&(exp.compatibleGameIds||[]).length){

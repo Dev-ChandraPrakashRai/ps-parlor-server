@@ -61,7 +61,7 @@ async function stationsAvailability(opts) {
     const wantedGames = opts.wantedGames || [];
     const [parlor, sts] = await Promise.all([
         models_1.Parlor.findById(parlorId),
-        models_1.GamingStation.find({ parlorId, status: 'active' }).populate('consoleTypeId'),
+        models_1.GamingStation.find({ parlorId, status: { $ne: 'hidden' } }).populate('consoleTypeId'),
     ]);
     if (!parlor)
         throw Object.assign(new Error('Parlor not found'), { status: 404 });
@@ -74,7 +74,7 @@ async function stationsAvailability(opts) {
         byStart[r.start] = sts.map((s) => {
             let compatible = true;
             if (exp) {
-                if (!(0, experience_service_1.stationSupportsExperience)(exp.slug, s))
+                if (!(0, experience_service_1.stationSupportsExperience)(exp.slug, s, exp))
                     compatible = false;
                 if (players > Math.min(exp.maxPlayers || 4, s.capacity || 4))
                     compatible = false;
@@ -86,7 +86,8 @@ async function stationsAvailability(opts) {
             }
             const busy = busyMap.get(String(s._id)) || [];
             const free = inRange.every(x => !x.past && intervalFree(busy, x.startMin, x.endMin));
-            return { station: s, available: compatible && free && !s.maintenance, compatible };
+            const stStatus = s.maintenance || s.status === 'maintenance' ? 'maintenance' : s.status;
+            return { station: s, stationStatus: stStatus, available: compatible && free && stStatus === 'active', compatible };
         });
     }
     return byStart;
@@ -115,7 +116,7 @@ async function validateExperienceForStation(exp, stationId, playerCount, gameIds
     if (exp) {
         // PS5 experience -> PS5 station, PS4 -> PS4 station, Steering Wheel ->
         // PS5 station with the steering-wheel equipment flag (Station 1).
-        if (!(0, experience_service_1.stationSupportsExperience)(exp.slug, st))
+        if (!(0, experience_service_1.stationSupportsExperience)(exp.slug, st, exp))
             throw Object.assign(new Error('Ye station is experience ke liye compatible nahi hai'), { status: 422, code: 'STATION_INCOMPATIBLE' });
         const maxP = Math.min(exp.maxPlayers || 4, st.capacity || 4);
         if (playerCount < (exp.minPlayers || 1) || playerCount > maxP)

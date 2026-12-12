@@ -6,7 +6,9 @@ import {EXPERIENCE_DEFS,defFor,publicSlugFor,resolveExperienceStatus} from '../c
 // doc rates (admin PUT /experiences/:slug), constants as defaults.
 export async function ratePerHourFor(slugOrDbSlug:string):Promise<number>{
  const def=defFor(slugOrDbSlug);
- if(!def) throw Object.assign(new Error('Experience not found'),{status:404,code:'EXPERIENCE_NOT_FOUND'});
+ if(!def){ const doc:any=await GamingExperience.findOne({slug:slugOrDbSlug});
+  if(doc?.pricePerHourPerPersonPaise>0) return doc.pricePerHourPerPersonPaise/100;
+  throw Object.assign(new Error('Experience not found'),{status:404,code:'EXPERIENCE_NOT_FOUND'}); }
  if(def.slug==='ps5'||def.slug==='ps4'){
   const ct:any=await ConsoleType.findOne({slug:def.consoleSlug});
   if(ct?.pricePerHour>0) return ct.pricePerHour;
@@ -21,11 +23,13 @@ export const ratePaiseFor=async(slugOrDbSlug:string)=>Math.round((await ratePerH
 
 // Station compatibility: PS5/PS4/GTA6 experiences need a station of that
 // console; Steering Wheel additionally needs the equipment flag (Station 1).
-export function stationSupportsExperience(slugOrDbSlug:string,station:any):boolean{
- const def=defFor(slugOrDbSlug); if(!def||!station) return false;
+export function stationSupportsExperience(slugOrDbSlug:string,station:any,expDoc?:any):boolean{
+ if(!station) return false;
+ const def=defFor(slugOrDbSlug);
+ const want=def?def.consoleSlug:(expDoc?.consoleSlug||'any');
  const consoleSlug=station.consoleTypeId?.slug;
- if(consoleSlug&&consoleSlug!==def.consoleSlug) return false;
- if(def.slug==='wheel'&&!(station.equipment||[]).includes('steering-wheel')) return false;
+ if(want&&want!=='any'&&consoleSlug&&consoleSlug!==want) return false;
+ if(def?.slug==='wheel'&&!(station.equipment||[]).includes('steering-wheel')) return false;
  return true;
 }
 
@@ -61,6 +65,22 @@ export async function listExperiences(withStationCounts=false){
    row.mappedStationCount=stations.filter((s:any)=>stationSupportsExperience(def.slug,s)).length;
   out.push(row);
  }
- return out;
+ // Admin-created custom cards (DB-only docs, not in config defs).
+ const defDbSlugs=new Set(EXPERIENCE_DEFS.map(d=>d.dbSlug));
+ for(const doc of docs.filter((d:any)=>!defDbSlugs.has(d.slug))){
+  const status=resolveExperienceStatus(doc,{status:'active'});
+  if(!withStationCounts&&status==='hidden') continue;
+  const ratePerHour=(doc.pricePerHourPerPersonPaise||0)/100;
+  const row:any={_id:doc._id,slug:doc.slug,name:doc.name,ratePerHour,
+   ratePaise:doc.pricePerHourPerPersonPaise||0,ratePerPersonPerHour:ratePerHour,
+   pricePerHourPerPersonPaise:doc.pricePerHourPerPersonPaise||0,status,
+   bookable:status==='active',consoleSlug:doc.consoleSlug||'any',custom:true,
+   description:doc.description||'',minPlayers:doc.minPlayers||1,maxPlayers:doc.maxPlayers||4,
+   compatibleStationIds:doc.compatibleStationIds||[],compatibleGameIds:doc.compatibleGameIds||[],
+   sortOrder:doc.sortOrder??99};
+  if(withStationCounts) row.mappedStationCount=stations.filter((st:any)=>stationSupportsExperience(doc.slug,st,doc)).length;
+  out.push(row);
+ }
+ return out.sort((a,b)=>(a.sortOrder??99)-(b.sortOrder??99));
 }
 export {publicSlugFor};
