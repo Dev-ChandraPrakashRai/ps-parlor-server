@@ -6,6 +6,7 @@ import {createBookingFromHold,cancelBooking,reschedule,quoteBooking} from '../se
 import {listExperiences,ratePerHourFor} from '../services/experience.service';
 import {dbSlugFor,defFor,validatePlayerCount,isValidExperienceStatus} from '../config/experiences';
 import {notify} from '../services/notification.service';
+import {ensureWalkinCode,generateWalkinCode} from '../services/walkin.service';
 import {toMinutes,toHHMM} from '../utils/time';
 import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
 
@@ -141,7 +142,7 @@ admin.post('/walkin-bookings',async(req,res,next)=>{try{
   const quote=await quoteBooking(String(user._id),{experienceId,experienceSlug,durationHours:(eMin-sMin)/60,playerCount:players,couponCode:couponCode||undefined});
   const hold:any=await createHold(String(user._id),stationId,date,sMin,eMin,env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gIds||[],quote,couponCode:quote.couponCode||undefined});
   const payAt=paymentStatus==='pay_at_parlor'||paymentMethod==='Pay at Parlor';
-  const bk:any=await createBookingFromHold(String(user._id),String(hold._id),{gameIds:gIds,couponCode:couponCode||undefined,payAtParlor:payAt});
+  const bk:any=await createBookingFromHold(String(user._id),String(hold._id),{gameIds:gIds,couponCode:couponCode||undefined,payAtParlor:payAt,adminWalkin:true});
   bk.source='walkin';
   if(paymentStatus==='paid'){ bk.paymentStatus='paid'; bk.status='confirmed'; await Payment.create({bookingId:bk._id,userId:user._id,provider:'walkin',method:paymentMethod||'Cash',amount:bk.total,status:'paid'}); }
   await bk.save();
@@ -246,9 +247,41 @@ admin.get('/payments',async(req,res,next)=>{try{
   if(req.query.from||req.query.to){ q.createdAt={}; if(req.query.from) q.createdAt.$gte=new Date(`${req.query.from}T00:00:00`); if(req.query.to) q.createdAt.$lte=new Date(`${req.query.to}T23:59:59.999`); }
   ok(res,await Payment.find(q).sort({createdAt:-1}).populate({path:'bookingId',select:'code date start total'}).populate({path:'userId',select:'name phone'}));
 }catch(e){next(e)}});
+// Payment HISTORY delete (owner): sirf Payment entries delete hoti hain,
+// Booking records aur unka paymentStatus bilkul nahi chhedte.
+function paymentFilterQuery(f:any={}){
+  const q:any={};
+  if(f.status) q.status=f.status;
+  if(f.kind) q.kind=f.kind;
+  if(f.method) q.method=new RegExp(String(f.method).replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'i');
+  if(f.from||f.to){ q.createdAt={}; if(f.from) q.createdAt.$gte=new Date(`${f.from}T00:00:00`); if(f.to) q.createdAt.$lte=new Date(`${f.to}T23:59:59.999`); }
+  return q;
+}
+admin.delete('/payments/all',async(req,res,next)=>{try{
+  if(req.body?.confirm!=='DELETE ALL') return res.status(400).json({error:'CONFIRM_REQUIRED',message:'All delete ke liye confirm bhejo'});
+  const r=await Payment.deleteMany({}); ok(res,{deleted:r.deletedCount});
+}catch(e){next(e)}});
+admin.delete('/payments/bulk',async(req,res,next)=>{try{
+  const ids=Array.isArray(req.body?.ids)?req.body.ids.filter((x:any)=>Types.ObjectId.isValid(String(x))):null;
+  const q=ids&&ids.length?{_id:{$in:ids}}:paymentFilterQuery(req.body?.filter||{});
+  if(!ids?.length&&!Object.keys(q).length) return res.status(400).json({error:'FILTER_REQUIRED',message:'Filtered delete ke liye filter ya ids bhejo'});
+  const r=await Payment.deleteMany(q); ok(res,{deleted:r.deletedCount});
+}catch(e){next(e)}});
+admin.delete('/payments/:id',async(req,res,next)=>{try{
+  if(!Types.ObjectId.isValid(req.params.id)) return res.status(400).json({error:'INVALID_ID'});
+  const r=await Payment.deleteOne({_id:req.params.id});
+  if(!r.deletedCount) return res.status(404).json({error:'NOT_FOUND'});
+  ok(res,{deleted:1});
+}catch(e){next(e)}});
 
 // ── parlor config (incl. operating hours) ───────────────────────────────────
-admin.get('/parlor',async(_req,res,next)=>{try{ const p=await Parlor.findOne(); if(!p) return res.status(404).json({error:'NOT_FOUND'}); ok(res,p); }catch(e){next(e)}});
+admin.get('/parlor',async(_req,res,next)=>{try{ const p:any=await Parlor.findOne().select('+walkinCode'); if(!p) return res.status(404).json({error:'NOT_FOUND'}); await ensureWalkinCode(p); ok(res,p); }catch(e){next(e)}});
+// Walk-in QR: regenerate invalidates the old printed QR/link immediately.
+admin.post('/parlor/walkin-code/regenerate',async(_req,res,next)=>{try{
+  const p:any=await Parlor.findOne().select('+walkinCode'); if(!p) return res.status(404).json({error:'NOT_FOUND'});
+  p.walkinCode=generateWalkinCode(); await p.save();
+  ok(res,{walkinCode:p.walkinCode,walkinLink:`${env.siteUrl.replace(/\/$/,'')}/book?walkin=${p.walkinCode}`});
+}catch(e){next(e)}});
 admin.put('/parlor',async(req,res,next)=>{try{
   const p:any=await Parlor.findOne(); if(!p) return res.status(404).json({error:'NOT_FOUND'});
   const b=req.body||{};

@@ -15,6 +15,7 @@ const booking_service_1 = require("../services/booking.service");
 const experience_service_1 = require("../services/experience.service");
 const experiences_1 = require("../config/experiences");
 const notification_service_1 = require("../services/notification.service");
+const walkin_service_1 = require("../services/walkin.service");
 const time_1 = require("../utils/time");
 const adminAuth_1 = require("../middleware/adminAuth");
 // ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
@@ -251,7 +252,7 @@ exports.admin.post('/walkin-bookings', async (req, res, next) => {
         const quote = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceId, experienceSlug, durationHours: (eMin - sMin) / 60, playerCount: players, couponCode: couponCode || undefined });
         const hold = await (0, availability_service_1.createHold)(String(user._id), stationId, date, sMin, eMin, env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: players, gameIds: gIds || [], quote, couponCode: quote.couponCode || undefined });
         const payAt = paymentStatus === 'pay_at_parlor' || paymentMethod === 'Pay at Parlor';
-        const bk = await (0, booking_service_1.createBookingFromHold)(String(user._id), String(hold._id), { gameIds: gIds, couponCode: couponCode || undefined, payAtParlor: payAt });
+        const bk = await (0, booking_service_1.createBookingFromHold)(String(user._id), String(hold._id), { gameIds: gIds, couponCode: couponCode || undefined, payAtParlor: payAt, adminWalkin: true });
         bk.source = 'walkin';
         if (paymentStatus === 'paid') {
             bk.paymentStatus = 'paid';
@@ -531,16 +532,87 @@ exports.admin.get('/payments', async (req, res, next) => {
         next(e);
     }
 });
+// Payment HISTORY delete (owner): sirf Payment entries delete hoti hain,
+// Booking records aur unka paymentStatus bilkul nahi chhedte.
+function paymentFilterQuery(f = {}) {
+    const q = {};
+    if (f.status)
+        q.status = f.status;
+    if (f.kind)
+        q.kind = f.kind;
+    if (f.method)
+        q.method = new RegExp(String(f.method).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    if (f.from || f.to) {
+        q.createdAt = {};
+        if (f.from)
+            q.createdAt.$gte = new Date(`${f.from}T00:00:00`);
+        if (f.to)
+            q.createdAt.$lte = new Date(`${f.to}T23:59:59.999`);
+    }
+    return q;
+}
+exports.admin.delete('/payments/all', async (req, res, next) => {
+    try {
+        if (req.body?.confirm !== 'DELETE ALL')
+            return res.status(400).json({ error: 'CONFIRM_REQUIRED', message: 'All delete ke liye confirm bhejo' });
+        const r = await models_1.Payment.deleteMany({});
+        ok(res, { deleted: r.deletedCount });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.delete('/payments/bulk', async (req, res, next) => {
+    try {
+        const ids = Array.isArray(req.body?.ids) ? req.body.ids.filter((x) => mongoose_1.Types.ObjectId.isValid(String(x))) : null;
+        const q = ids && ids.length ? { _id: { $in: ids } } : paymentFilterQuery(req.body?.filter || {});
+        if (!ids?.length && !Object.keys(q).length)
+            return res.status(400).json({ error: 'FILTER_REQUIRED', message: 'Filtered delete ke liye filter ya ids bhejo' });
+        const r = await models_1.Payment.deleteMany(q);
+        ok(res, { deleted: r.deletedCount });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.delete('/payments/:id', async (req, res, next) => {
+    try {
+        if (!mongoose_1.Types.ObjectId.isValid(req.params.id))
+            return res.status(400).json({ error: 'INVALID_ID' });
+        const r = await models_1.Payment.deleteOne({ _id: req.params.id });
+        if (!r.deletedCount)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        ok(res, { deleted: 1 });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 // ── parlor config (incl. operating hours) ───────────────────────────────────
 exports.admin.get('/parlor', async (_req, res, next) => { try {
-    const p = await models_1.Parlor.findOne();
+    const p = await models_1.Parlor.findOne().select('+walkinCode');
     if (!p)
         return res.status(404).json({ error: 'NOT_FOUND' });
+    await (0, walkin_service_1.ensureWalkinCode)(p);
     ok(res, p);
 }
 catch (e) {
     next(e);
 } });
+// Walk-in QR: regenerate invalidates the old printed QR/link immediately.
+exports.admin.post('/parlor/walkin-code/regenerate', async (_req, res, next) => {
+    try {
+        const p = await models_1.Parlor.findOne().select('+walkinCode');
+        if (!p)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        p.walkinCode = (0, walkin_service_1.generateWalkinCode)();
+        await p.save();
+        ok(res, { walkinCode: p.walkinCode, walkinLink: `${env_1.env.siteUrl.replace(/\/$/, '')}/book?walkin=${p.walkinCode}` });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.admin.put('/parlor', async (req, res, next) => {
     try {
         const p = await models_1.Parlor.findOne();

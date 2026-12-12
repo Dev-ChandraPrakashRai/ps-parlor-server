@@ -88,3 +88,22 @@ const models_1 = require("../src/models");
         }
     }, 60000);
 });
+const walkin_service_1 = require("../src/services/walkin.service");
+(0, vitest_1.describe)('walk-in QR code (counter only for walk-in)', () => {
+    (0, vitest_1.it)('generates 10-char unambiguous codes, unique', () => {
+        const a = (0, walkin_service_1.generateWalkinCode)(), b = (0, walkin_service_1.generateWalkinCode)();
+        (0, vitest_1.expect)(a).toHaveLength(10);
+        (0, vitest_1.expect)(a).toMatch(/^[A-HJ-KM-NP-Z2-9]+$/);
+        (0, vitest_1.expect)(a).not.toBe(b);
+    });
+    (0, vitest_1.it)('validates exact code only (case-insensitive input)', () => {
+        const parlor = { walkinCode: 'ABCD2345EF' };
+        (0, vitest_1.expect)((0, walkin_service_1.isValidWalkinCode)(parlor, 'ABCD2345EF')).toBe(true);
+        (0, vitest_1.expect)((0, walkin_service_1.isValidWalkinCode)(parlor, 'abcd2345ef')).toBe(true);
+        (0, vitest_1.expect)((0, walkin_service_1.isValidWalkinCode)(parlor, 'ABCD2345EG')).toBe(false);
+        (0, vitest_1.expect)((0, walkin_service_1.isValidWalkinCode)(parlor, '')).toBe(false);
+        (0, vitest_1.expect)((0, walkin_service_1.isValidWalkinCode)(parlor, undefined)).toBe(false);
+        (0, vitest_1.expect)((0, walkin_service_1.isValidWalkinCode)({}, 'ABCD2345EF')).toBe(false); // no code set -> counter closed
+        (0, vitest_1.expect)((0, walkin_service_1.isValidWalkinCode)(null, 'ABCD2345EF')).toBe(false);
+    });
+});

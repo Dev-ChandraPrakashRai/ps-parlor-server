@@ -4,6 +4,7 @@ exports.ensureAstranova = void 0;
 exports.seedIfEmpty = seedIfEmpty;
 exports.ensureNovyx = ensureNovyx;
 const password_1 = require("../utils/password");
+const walkin_service_1 = require("../services/walkin.service");
 const models_1 = require("../models");
 // Idempotent first-boot seed: fills an empty database with the launch data.
 // Runs on server start so a fresh deploy (e.g. Render) is usable immediately.
@@ -21,7 +22,7 @@ async function seedIfEmpty() {
         return;
     }
     console.log('Empty database — seeding launch data…');
-    const parlor = await models_1.Parlor.create({ name: 'NOVYX', description: 'PS5 & PS4 gaming lounge — 4K TVs, premium controllers and steering-wheel racing.', images: ['https://images.unsplash.com/photo-1606813907291-d86efa9b94db?w=1200'], address: 'MG Road, Bengaluru', city: 'Bengaluru', lat: 12.9756, lng: 77.6066, phone: '', openTime: '10:00', closeTime: '23:00', facilities: ['AC', 'Comfortable seating', 'Gaming headset', 'High-speed internet', 'Snacks', 'Private gaming rooms'], rules: ['No outside food in gaming zone', 'Arrive 10 min early'], payAtParlor: true });
+    const parlor = await models_1.Parlor.create({ name: 'NOVYX', description: 'PS5 & PS4 gaming lounge — 4K TVs, premium controllers and steering-wheel racing.', images: ['https://images.unsplash.com/photo-1606813907291-d86efa9b94db?w=1200'], address: 'MG Road, Bengaluru', city: 'Bengaluru', lat: 12.9756, lng: 77.6066, phone: '', openTime: '10:00', closeTime: '23:00', facilities: ['AC', 'Comfortable seating', 'Gaming headset', 'High-speed internet', 'Snacks', 'Private gaming rooms'], rules: ['No outside food in gaming zone', 'Arrive 10 min early'], payAtParlor: true, walkinCode: (0, walkin_service_1.generateWalkinCode)() });
     const ps5 = await models_1.ConsoleType.create({ name: 'PS5 Premium', slug: 'ps5', description: '4K • 120 FPS • Latest Games', pricePerHour: 120, features: ['4K TV', 'DualSense controller', 'Latest games'] });
     const ps4 = await models_1.ConsoleType.create({ name: 'PS4 Classic', slug: 'ps4', description: 'Full HD • Great Games Collection', pricePerHour: 70, features: ['FHD TV', 'Classic library'] });
     for (let i = 1; i <= 4; i++)
@@ -37,7 +38,8 @@ async function seedIfEmpty() {
 // (old PlayStation/ATOM/ASTRANOVA branding + per-station pricing) picks up
 // the NOVYX brand, per-person rates and the four gaming experiences.
 async function ensureNovyx() {
-    const parlor = await models_1.Parlor.findOne();
+    const parlor = await models_1.Parlor.findOne().select('+walkinCode');
+    await (0, walkin_service_1.ensureWalkinCode)(parlor); // walk-in QR code exists from first boot
     if (parlor && /playstation gaming parlor|^atom|astranova/i.test(parlor.name || '')) {
         parlor.name = 'NOVYX';
         await parlor.save();

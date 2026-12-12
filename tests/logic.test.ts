@@ -72,3 +72,21 @@ describe('google returning user',()=>{
     } finally { await mongoose.disconnect(); await mongod.stop(); }
   },60000);
 });
+
+import {generateWalkinCode,isValidWalkinCode} from '../src/services/walkin.service';
+describe('walk-in QR code (counter only for walk-in)',()=>{
+  it('generates 10-char unambiguous codes, unique',()=>{
+    const a=generateWalkinCode(),b=generateWalkinCode();
+    expect(a).toHaveLength(10); expect(a).toMatch(/^[A-HJ-KM-NP-Z2-9]+$/); expect(a).not.toBe(b);
+  });
+  it('validates exact code only (case-insensitive input)',()=>{
+    const parlor={walkinCode:'ABCD2345EF'};
+    expect(isValidWalkinCode(parlor,'ABCD2345EF')).toBe(true);
+    expect(isValidWalkinCode(parlor,'abcd2345ef')).toBe(true);
+    expect(isValidWalkinCode(parlor,'ABCD2345EG')).toBe(false);
+    expect(isValidWalkinCode(parlor,'')).toBe(false);
+    expect(isValidWalkinCode(parlor,undefined)).toBe(false);
+    expect(isValidWalkinCode({},'ABCD2345EF')).toBe(false); // no code set -> counter closed
+    expect(isValidWalkinCode(null,'ABCD2345EF')).toBe(false);
+  });
+});

@@ -18,6 +18,7 @@ const experiences_1 = require("../config/experiences");
 const tokens_1 = require("../utils/tokens");
 const availability_service_2 = require("./availability.service");
 const time_1 = require("../utils/time");
+const walkin_service_1 = require("./walkin.service");
 async function validateCoupon(code, userId, subtotal) { const c = await models_1.Coupon.findOne({ code: code.toUpperCase(), active: true }); if (!c)
     return { valid: false, reason: 'Invalid coupon' }; const now = new Date(); if (c.startsAt && now < c.startsAt)
     return { valid: false, reason: 'Coupon not started' }; if (c.endsAt && now > c.endsAt)
@@ -102,8 +103,13 @@ async function createBookingFromHold(userId, holdId, opts) {
             discount = v.discount || 0;
         coupon = v.coupon;
     }
-    const parlor = await models_1.Parlor.findById(hold.parlorId);
-    const payAt = !!opts.payAtParlor && parlor.payAtParlor;
+    const parlor = await models_1.Parlor.findById(hold.parlorId).select('+walkinCode');
+    // Anti fake-booking: Pay at Counter only for walk-in customers who
+    // scanned the parlor QR (?walkin=<code>). Online users must pay UPI.
+    const counterRequested = opts.paymentMethod === 'counter' || !!opts.payAtParlor;
+    if (counterRequested && !opts.adminWalkin && !(0, walkin_service_1.isValidWalkinCode)(parlor, opts.walkinCode))
+        throw Object.assign(new Error('Pay at Counter sirf parlor me Walk-in QR scan karne par milta hai. Online booking ke liye UPI se pay karo.'), { status: 403, code: 'COUNTER_WALKIN_ONLY' });
+    const payAt = counterRequested && parlor.payAtParlor;
     const isUpi = opts.paymentMethod === 'upi';
     const bk = await models_1.Booking.create({ code: (0, tokens_1.bookingCode)(), userId, parlorId: hold.parlorId, stationId: hold.stationId, consoleTypeId: ct._id, date: hold.date, start: fmt(hold.startMin), end: fmt(hold.endMin), startMin: hold.startMin, endMin: hold.endMin, durationHours: hours, gameIds: opts.gameIds || [], source: (opts.source || 'app'), paymentMethod: opts.paymentMethod || (payAt ? 'counter' : undefined), experienceId: hold.experienceId, experienceSlug: hold.experienceSlug ? (0, experiences_1.publicSlugFor)(hold.experienceSlug) : undefined, experienceName: hold.experienceName || hold.experienceNameSnapshot, experienceNameSnapshot: hold.experienceNameSnapshot, playerCount: hold.playerCount || 1, pricePerHourPerPersonPaise: hold.pricePerHourPerPersonPaise, subtotalPaise: hasQuote ? hold.subtotalPaise : Math.round(priced.subtotal * 100), discountPaise: Math.round(discount * 100), totalPaise: hasQuote ? hold.totalPaise : Math.round((priced.subtotal - discount) * 100), idempotencyKey: opts.idempotencyKey || undefined, subtotal: priced.subtotal, tax: 0, discount, total: priced.subtotal - discount, couponCode: coupon?.code, paymentStatus: isUpi ? 'upi_pending' : (payAt ? 'pay_at_parlor' : 'pending'), status: payAt ? 'confirmed' : 'pending', qrToken: (0, tokens_1.qrToken)() });
     hold.status = 'converted';

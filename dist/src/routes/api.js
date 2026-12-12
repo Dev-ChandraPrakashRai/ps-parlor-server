@@ -21,6 +21,7 @@ const time_1 = require("../utils/time");
 const experience_service_1 = require("../services/experience.service");
 const experiences_1 = require("../config/experiences");
 const google_user_service_1 = require("../services/google-user.service");
+const walkin_service_1 = require("../services/walkin.service");
 exports.api = (0, express_1.Router)();
 const ok = (res, d) => res.json({ data: d });
 const reg = zod_1.z.object({ name: zod_1.z.string().min(2), phone: zod_1.z.string().regex(/^[6-9]\d{9}$/), email: zod_1.z.string().email().optional().or(zod_1.z.literal('')), password: zod_1.z.string().min(8) });
@@ -38,7 +39,14 @@ const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, 
 const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 exports.api.get('/config/public', async (_req, res, next) => { try {
     const p = await models_1.Parlor.findOne();
-    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass) });
+    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
+}
+catch (e) {
+    next(e);
+} });
+exports.api.get('/config/walkin', async (req, res, next) => { try {
+    const p = await models_1.Parlor.findOne().select('+walkinCode');
+    ok(res, { valid: (0, walkin_service_1.isValidWalkinCode)(p, String(req.query.code || '')) });
 }
 catch (e) {
     next(e);
@@ -290,7 +298,8 @@ catch (e) {
     next(e);
 } });
 exports.api.post('/bookings', auth_1.requireAuth, async (req, res, next) => { try {
-    const b = await (0, booking_service_1.createBookingFromHold)(req.user.id, req.body.holdId, req.body);
+    const { adminWalkin: _strip, ...bookingOpts } = req.body || {};
+    const b = await (0, booking_service_1.createBookingFromHold)(req.user.id, req.body.holdId, bookingOpts);
     (0, notification_service_1.notify)(req.user.id, 'booking', b.status === 'confirmed' ? 'Booking confirmed' : 'Booking created — payment pending', `Station booking ${b.code} on ${b.date} ${b.start}`, String(b._id)).catch(() => { });
     req.app.get('io')?.emit('booking:created', { id: b._id });
     ok(res, b);
