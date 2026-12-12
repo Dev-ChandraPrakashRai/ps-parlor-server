@@ -52,3 +52,39 @@ const experiences_1 = require("../src/config/experiences");
         (0, vitest_1.expect)((0, experiences_1.isValidExperienceStatus)('bogus')).toBe(false);
     });
 });
+// Returning Google user continuity: same sub/email -> same account, history kept.
+const mongoose_1 = __importDefault(require("mongoose"));
+const mongodb_memory_server_1 = require("mongodb-memory-server");
+const google_user_service_1 = require("../src/services/google-user.service");
+const models_1 = require("../src/models");
+(0, vitest_1.describe)('google returning user', () => {
+    (0, vitest_1.it)('second login same sub/email returns same id, bookings preserved, profile not overwritten', async () => {
+        const mongod = await mongodb_memory_server_1.MongoMemoryServer.create();
+        await mongoose_1.default.connect(mongod.getUri());
+        try {
+            const first = await (0, google_user_service_1.findOrCreateEmailUser)('  Player@Gmail.com ', 'Player One', 21, undefined, 'google-sub-1');
+            await models_1.Booking.collection.insertOne({ code: 'PSBTEST1', userId: first._id, date: '2026-12-20', total: 480, status: 'confirmed' });
+            // user customizes profile + sets real phone
+            first.name = 'My Custom Name';
+            first.phone = '9876543210';
+            first.phoneSet = true;
+            await first.save();
+            const second = await (0, google_user_service_1.findOrCreateEmailUser)('player@gmail.com', 'Player One', undefined, 'https://img.example/a.png', 'google-sub-1');
+            (0, vitest_1.expect)(String(second._id)).toBe(String(first._id));
+            (0, vitest_1.expect)(second.name).toBe('My Custom Name');
+            (0, vitest_1.expect)(second.phone).toBe('9876543210');
+            (0, vitest_1.expect)(second.phoneSet).toBe(true);
+            (0, vitest_1.expect)(second.avatar).toContain('a.png');
+            (0, vitest_1.expect)(await models_1.User.countDocuments({})).toBe(1);
+            (0, vitest_1.expect)(await models_1.Booking.countDocuments({ userId: first._id })).toBe(1);
+            // email-only path (OTP) also resolves to same account
+            const third = await (0, google_user_service_1.findOrCreateEmailUser)('PLAYER@gmail.com');
+            (0, vitest_1.expect)(String(third._id)).toBe(String(first._id));
+            (0, vitest_1.expect)((0, google_user_service_1.normalizeEmail)('  A@B.COM ')).toBe('a@b.com');
+        }
+        finally {
+            await mongoose_1.default.disconnect();
+            await mongod.stop();
+        }
+    }, 60000);
+});

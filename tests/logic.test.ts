@@ -43,3 +43,32 @@ describe('experience status control',()=>{
     expect(isValidExperienceStatus('bogus')).toBe(false);
   });
 });
+
+// Returning Google user continuity: same sub/email -> same account, history kept.
+import mongoose from 'mongoose';
+import {MongoMemoryServer} from 'mongodb-memory-server';
+import {findOrCreateEmailUser,normalizeEmail} from '../src/services/google-user.service';
+import {User,Booking} from '../src/models';
+describe('google returning user',()=>{
+  it('second login same sub/email returns same id, bookings preserved, profile not overwritten',async()=>{
+    const mongod=await MongoMemoryServer.create();
+    await mongoose.connect(mongod.getUri());
+    try{
+      const first:any=await findOrCreateEmailUser('  Player@Gmail.com ','Player One',21,undefined,'google-sub-1');
+      await Booking.collection.insertOne({code:'PSBTEST1',userId:first._id,date:'2026-12-20',total:480,status:'confirmed'} as any);
+      // user customizes profile + sets real phone
+      first.name='My Custom Name'; first.phone='9876543210'; first.phoneSet=true; await first.save();
+      const second:any=await findOrCreateEmailUser('player@gmail.com','Player One',undefined,'https://img.example/a.png','google-sub-1');
+      expect(String(second._id)).toBe(String(first._id));
+      expect(second.name).toBe('My Custom Name');
+      expect(second.phone).toBe('9876543210'); expect(second.phoneSet).toBe(true);
+      expect(second.avatar).toContain('a.png');
+      expect(await User.countDocuments({})).toBe(1);
+      expect(await Booking.countDocuments({userId:first._id})).toBe(1);
+      // email-only path (OTP) also resolves to same account
+      const third:any=await findOrCreateEmailUser('PLAYER@gmail.com');
+      expect(String(third._id)).toBe(String(first._id));
+      expect(normalizeEmail('  A@B.COM ')).toBe('a@b.com');
+    } finally { await mongoose.disconnect(); await mongod.stop(); }
+  },60000);
+});

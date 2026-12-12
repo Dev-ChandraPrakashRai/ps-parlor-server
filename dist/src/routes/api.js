@@ -20,6 +20,7 @@ const notification_service_1 = require("../services/notification.service");
 const time_1 = require("../utils/time");
 const experience_service_1 = require("../services/experience.service");
 const experiences_1 = require("../config/experiences");
+const google_user_service_1 = require("../services/google-user.service");
 exports.api = (0, express_1.Router)();
 const ok = (res, d) => res.json({ data: d });
 const reg = zod_1.z.object({ name: zod_1.z.string().min(2), phone: zod_1.z.string().regex(/^[6-9]\d{9}$/), email: zod_1.z.string().email().optional().or(zod_1.z.literal('')), password: zod_1.z.string().min(8) });
@@ -27,30 +28,13 @@ exports.api.post('/auth/register', async (req, res, next) => { try {
     const b = reg.parse(req.body);
     if (await models_1.User.findOne({ phone: b.phone }))
         return res.status(409).json({ error: 'PHONE_EXISTS' });
-    const u = await models_1.User.create({ name: b.name, phone: b.phone, phoneSet: true, email: b.email || undefined, passwordHash: await (0, password_1.hashPassword)(b.password) });
+    const u = await models_1.User.create({ name: b.name, phone: b.phone, phoneSet: true, email: b.email ? (0, google_user_service_1.normalizeEmail)(b.email) : undefined, passwordHash: await (0, password_1.hashPassword)(b.password) });
     ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 }
 catch (e) {
     next(e);
 } });
 const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, age: u.age, phoneSet: !!u.phoneSet, avatar: u.avatar, role: u.role });
-// Placeholder phone for email/Google-only accounts (User.phone is required+unique).
-async function placeholderPhone(email) { let base = '9' + Array.from(crypto_1.default.createHash('md5').update(email.toLowerCase()).digest()).map(b => String(b % 10)).join('').slice(0, 9); let phone = base; let n = 0; while (await models_1.User.findOne({ phone })) {
-    n++;
-    phone = base.slice(0, 9) + String(n % 10);
-} return phone; }
-async function findOrCreateEmailUser(email, name, age, avatar) { let u = await models_1.User.findOne({ email }); if (!u) {
-    u = await models_1.User.create({ name: name || email.split('@')[0], phone: await placeholderPhone(email), email, age: age || undefined, avatar, passwordHash: await (0, password_1.hashPassword)(crypto_1.default.randomBytes(16).toString('hex')), role: 'customer' });
-}
-else {
-    if (name && u.name !== name)
-        u.name = name;
-    if (age && !u.age)
-        u.age = age;
-    if (avatar && !u.avatar)
-        u.avatar = avatar;
-    await u.save();
-} return u; }
 const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 exports.api.get('/config/public', async (_req, res, next) => { try {
     const p = await models_1.Parlor.findOne();
@@ -60,7 +44,7 @@ catch (e) {
     next(e);
 } });
 exports.api.post('/auth/email-otp/request', async (req, res, next) => { try {
-    const email = zod_1.z.string().email().parse(req.body.email);
+    const email = (0, google_user_service_1.normalizeEmail)(zod_1.z.string().email().parse(String(req.body.email || '').trim()));
     if (!env_1.env.smtpUser || !env_1.env.smtpPass)
         return res.status(503).json({ error: 'CONFIG_MISSING', message: 'Email OTP is not configured on the server yet (needs a free Gmail App Password in SMTP_USER/SMTP_PASS). Use password login or Demo login to test.' });
     const code = String(Math.floor(100000 + Math.random() * 900000));
@@ -74,12 +58,12 @@ catch (e) {
     next(e);
 } });
 exports.api.post('/auth/email-otp/verify', async (req, res, next) => { try {
-    const email = zod_1.z.string().email().parse(req.body.email);
+    const email = (0, google_user_service_1.normalizeEmail)(zod_1.z.string().email().parse(String(req.body.email || '').trim()));
     const o = await models_1.Otp.findOne({ email, purpose: 'email-login' }).sort({ createdAt: -1 });
     if (!o || o.expiresAt < new Date() || !(await (0, password_1.verifyPassword)(String(req.body.otp || ''), o.codeHash)))
         return res.status(400).json({ error: 'OTP_INVALID', message: 'OTP is wrong or expired' });
     await models_1.Otp.deleteMany({ email, purpose: 'email-login' });
-    const u = await findOrCreateEmailUser(email, req.body.name, req.body.age ? +req.body.age : undefined);
+    const u = await (0, google_user_service_1.findOrCreateEmailUser)(email, req.body.name, req.body.age ? +req.body.age : undefined);
     authOut(res, u);
 }
 catch (e) {
@@ -96,7 +80,7 @@ exports.api.post('/auth/google', async (req, res, next) => { try {
         return res.status(401).json({ error: 'GOOGLE_AUD_MISMATCH' });
     if (!info.email || info.email_verified !== 'true')
         return res.status(401).json({ error: 'GOOGLE_EMAIL_UNVERIFIED' });
-    const u = await findOrCreateEmailUser(info.email, info.name, req.body.age ? +req.body.age : undefined, info.picture);
+    const u = await (0, google_user_service_1.findOrCreateEmailUser)(info.email, info.name, req.body.age ? +req.body.age : undefined, info.picture, info.sub);
     authOut(res, u);
 }
 catch (e) {
