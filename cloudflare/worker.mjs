@@ -51,6 +51,14 @@ function bridge(app, request, bodyText) {
       on() {}, once() {}, emit() {}, addListener() {}, removeListener() {},
     };
     req.res = res; res.req = req;
+    // Never hang the client forever: if Express doesn't finish in 25s,
+    // answer 503 — idempotent booking retry recovers the real booking.
+    setTimeout(() => {
+      if (!res.headersSent) {
+        res.headersSent = true;
+        resolve(Response.json({ error: { code: 'TIMEOUT', message: 'Server response me time lag raha hai. My Bookings check karo.' } }, { status: 503, headers }));
+      }
+    }, 25000);
     try { app(req, res); } catch (e) { reject(e); }
   });
 }

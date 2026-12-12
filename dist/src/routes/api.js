@@ -291,7 +291,7 @@ catch (e) {
 } });
 exports.api.post('/bookings', auth_1.requireAuth, async (req, res, next) => { try {
     const b = await (0, booking_service_1.createBookingFromHold)(req.user.id, req.body.holdId, req.body);
-    await (0, notification_service_1.notify)(req.user.id, 'booking', b.status === 'confirmed' ? 'Booking confirmed' : 'Booking created — payment pending', `Station booking ${b.code} on ${b.date} ${b.start}`, String(b._id));
+    (0, notification_service_1.notify)(req.user.id, 'booking', b.status === 'confirmed' ? 'Booking confirmed' : 'Booking created — payment pending', `Station booking ${b.code} on ${b.date} ${b.start}`, String(b._id)).catch(() => { });
     req.app.get('io')?.emit('booking:created', { id: b._id });
     ok(res, b);
 }
