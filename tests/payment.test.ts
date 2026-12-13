@@ -212,3 +212,33 @@ describe('payment attempt flow (in-memory Mongo)',()=>{
     }
   },60000);
 });
+
+// @ts-ignore - plain JS module shared with user-app
+import {UPI_APPS,androidIntentUrl,appSchemeUrl} from '../../user-app/src/upiApps.js';
+describe('UPI app selector URIs (merchant Paytm, ₹1 test)',()=>{
+  const uri=buildUpiUri({pa:'paytmqr6igwx2@ptys',pn:'Paytm',amountPaise:100,tn:'PSB123456'});
+  it('generic chooser payload exact',()=>{
+    expect(uri).toBe('upi://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
+  });
+  it('har app package intent me same payload + browser fallback',()=>{
+    expect(UPI_APPS.map((a:any)=>a.name)).toEqual(['GPay','PhonePe','Paytm','BHIM','Navi']);
+    for(const app of UPI_APPS){
+      const href=androidIntentUrl(uri,app.pkg);
+      expect(href.startsWith('intent://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456#Intent;scheme=upi;package='+app.pkg)).toBe(true);
+      expect(href).toContain('S.browser_fallback_url='+encodeURIComponent(uri));
+      expect(href.endsWith(';end')).toBe(true);
+    }
+  });
+  it('app scheme variants payload nahi badalte',()=>{
+    const byName=Object.fromEntries(UPI_APPS.map((a:any)=>[a.name,a]));
+    expect(appSchemeUrl(uri,byName.GPay)).toBe('tez://upi/pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
+    expect(appSchemeUrl(uri,byName.PhonePe)).toContain('phonepe://pay?pa=');
+    expect(appSchemeUrl(uri,byName.Paytm)).toContain('paytmmp://pay?pa=');
+    expect(appSchemeUrl(uri,byName.BHIM)).toContain('bhim://pay?pa=');
+    expect(appSchemeUrl(uri,byName.Navi)).toBe(uri); // Navi scheme documented nahi, package intent use hota hai
+  });
+  it('non-upi URI as-is rehta hai',()=>{
+    expect(androidIntentUrl('https://example.com/pay','com.phonepe.app')).toBe('https://example.com/pay');
+    expect(androidIntentUrl('','com.phonepe.app')).toBe('');
+  });
+});

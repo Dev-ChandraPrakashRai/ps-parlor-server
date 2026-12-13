@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.PushSubscription = exports.PushConfig = exports.GamingExperience = exports.Otp = exports.Notification = exports.Coupon = exports.AdminSession = exports.PaymentAttempt = exports.Payment = exports.Booking = exports.BookingHold = exports.Game = exports.GamingStation = exports.ConsoleType = exports.Parlor = exports.User = void 0;
+exports.PushSubscription = exports.PushConfig = exports.GamingExperience = exports.Otp = exports.Notification = exports.Coupon = exports.AdminSession = exports.WebhookEvent = exports.PaymentAttempt = exports.Payment = exports.Booking = exports.BookingHold = exports.Game = exports.GamingStation = exports.ConsoleType = exports.Parlor = exports.User = void 0;
 const mongoose_1 = require("mongoose");
 const req = { type: String, required: true };
 exports.User = (0, mongoose_1.model)('User', new mongoose_1.Schema({ name: req, phone: { type: String, required: true, unique: true, index: true }, email: { type: String, sparse: true, unique: true, index: true }, googleId: { type: String, sparse: true, unique: true, index: true }, age: Number, phoneSet: { type: Boolean, default: false }, passwordHash: req, avatar: String, role: { type: String, enum: ['customer', 'admin', 'staff'], default: 'customer' }, status: { type: String, enum: ['active', 'blocked'], default: 'active' }, refreshTokenHash: String, pushToken: String }, { timestamps: true }));
@@ -37,6 +37,12 @@ exports.Payment = (0, mongoose_1.model)('Payment', new mongoose_1.Schema({ booki
 // awaiting_payment -> verification_pending (UTR claimed) -> verified|rejected
 // awaiting_payment -> expired (window passed, slot released)
 // late claim after expiry -> reconciliation_required -> verified|refunded|rejected
+// Gateway/evidence snapshot attached by the YouPI adapter + webhook layer.
+// Evidence only: gateway state never marks a booking paid by itself.
+const gatewayEvidenceSchema = new mongoose_1.Schema({
+    event: String, utr: String, verificationTag: String, verificationLevel: Number,
+    settlementState: String, observedAt: Date,
+}, { _id: false });
 exports.PaymentAttempt = (0, mongoose_1.model)('PaymentAttempt', new mongoose_1.Schema({
     bookingId: { type: mongoose_1.Types.ObjectId, ref: 'Booking', required: true, index: true },
     customerId: { type: mongoose_1.Types.ObjectId, ref: 'User', required: true, index: true },
@@ -52,8 +58,48 @@ exports.PaymentAttempt = (0, mongoose_1.model)('PaymentAttempt', new mongoose_1.
     verifiedAt: Date,
     verifiedBy: String,
     rejectionReason: String,
+    // ── provider adapter layer (manual_upi default; youpi when enabled) ──
+    paymentProvider: { type: String, enum: ['manual_upi', 'youpi'], default: 'manual_upi' },
+    merchantId: { type: String, index: true, sparse: true },
+    gatewayPaymentId: { type: String, unique: true, sparse: true, index: true },
+    gatewayOrderId: { type: String, unique: true, sparse: true, index: true },
+    gatewayCheckoutUrl: String,
+    currency: { type: String, default: 'INR' },
+    paymentMethod: { type: String, enum: ['MANUAL_UPI', 'UPI', 'COD', 'CASH_COUNTER', 'CARD_COUNTER'], default: 'MANUAL_UPI' },
+    gatewayStatus: String,
+    gatewayUpdatedAt: Date,
+    gatewayEvidence: { type: gatewayEvidenceSchema, default: undefined },
+    verificationStatus: { type: String, enum: ['unverified', 'evidence_observed', 'verification_pending', 'verified', 'rejected'], default: 'unverified', index: true },
+    reconciliationStatus: { type: String, enum: ['none', 'pending', 'required', 'reconciled'], default: 'none', index: true },
+    failureReason: String,
+    idempotencyKey: { type: String, unique: true, sparse: true, index: true },
 }, { timestamps: true }));
 exports.PaymentAttempt.schema.index({ bookingId: 1, createdAt: -1 });
+// One verified UTR per receiving VPA: the same bank reference cannot verify
+// two attempts paid to the same recipient. Partial so unverified claims and
+// attempts without a UTR/recipient never collide.
+exports.PaymentAttempt.schema.index({ recipientVpaSnapshot: 1, transactionReference: 1 }, { unique: true, name: 'verified_utr_per_recipient',
+    partialFilterExpression: { status: 'verified',
+        transactionReference: { $type: 'string' },
+        recipientVpaSnapshot: { $type: 'string' } } });
+// Inbound gateway webhook deliveries, persisted for dedupe/replay safety.
+// payloadHash binds a deliveryId to one exact body: same id + different hash
+// is rejected, same id + same hash after processing is a duplicate ack.
+exports.WebhookEvent = (0, mongoose_1.model)('WebhookEvent', new mongoose_1.Schema({
+    provider: { type: String, default: 'youpi', index: true },
+    deliveryId: { type: String, required: true, unique: true, index: true },
+    event: { type: String, required: true, index: true },
+    payloadHash: { type: String, required: true },
+    merchantId: String,
+    gatewayPaymentId: { type: String, index: true, sparse: true },
+    gatewayOrderId: { type: String, index: true, sparse: true },
+    attemptId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentAttempt', index: true, sparse: true },
+    amountPaise: Number,
+    currency: String,
+    status: { type: String, enum: ['received', 'processed', 'rejected', 'ignored'], default: 'received', index: true },
+    reason: String,
+    processedAt: Date,
+}, { timestamps: true }));
 exports.AdminSession = (0, mongoose_1.model)('AdminSession', new mongoose_1.Schema({ tokenHash: { type: String, unique: true, index: true }, csrfHash: String, credentialVersion: Number, expiresAt: { type: Date, index: true }, idleExpiresAt: Date, lastActivityAt: Date }, { timestamps: true }));
 exports.Coupon = (0, mongoose_1.model)('Coupon', new mongoose_1.Schema({ kind: { type: String, enum: ['coupon', 'offer'], default: 'coupon' }, code: { type: String, unique: true, uppercase: true }, type: { type: String, enum: ['percent', 'flat'] }, value: Number, minAmount: { type: Number, default: 0 }, maxDiscount: Number, startsAt: Date, endsAt: Date, totalLimit: Number, perUserLimit: { type: Number, default: 1 }, usedCount: { type: Number, default: 0 }, usedBy: [{ type: mongoose_1.Types.ObjectId, ref: 'User' }], active: { type: Boolean, default: true }, title: String, description: String }, { timestamps: true }));
 exports.Notification = (0, mongoose_1.model)('Notification', new mongoose_1.Schema({ userId: { type: mongoose_1.Types.ObjectId, ref: 'User', required: true, index: true }, type: String, title: req, body: req, bookingId: { type: mongoose_1.Types.ObjectId, ref: 'Booking' }, read: { type: Boolean, default: false } }, { timestamps: true }));

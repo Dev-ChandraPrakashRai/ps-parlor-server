@@ -238,3 +238,32 @@ const models_1 = require("../src/models");
         }
     }, 60000);
 });
+// @ts-ignore - plain JS module shared with user-app
+const upiApps_js_1 = require("../../user-app/src/upiApps.js");
+(0, vitest_1.describe)('UPI app selector URIs (merchant Paytm, ₹1 test)', () => {
+    const uri = (0, payment_service_1.buildUpiUri)({ pa: 'paytmqr6igwx2@ptys', pn: 'Paytm', amountPaise: 100, tn: 'PSB123456' });
+    (0, vitest_1.it)('generic chooser payload exact', () => {
+        (0, vitest_1.expect)(uri).toBe('upi://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
+    });
+    (0, vitest_1.it)('har app package intent me same payload + browser fallback', () => {
+        (0, vitest_1.expect)(upiApps_js_1.UPI_APPS.map((a) => a.name)).toEqual(['GPay', 'PhonePe', 'Paytm', 'BHIM', 'Navi']);
+        for (const app of upiApps_js_1.UPI_APPS) {
+            const href = (0, upiApps_js_1.androidIntentUrl)(uri, app.pkg);
+            (0, vitest_1.expect)(href.startsWith('intent://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456#Intent;scheme=upi;package=' + app.pkg)).toBe(true);
+            (0, vitest_1.expect)(href).toContain('S.browser_fallback_url=' + encodeURIComponent(uri));
+            (0, vitest_1.expect)(href.endsWith(';end')).toBe(true);
+        }
+    });
+    (0, vitest_1.it)('app scheme variants payload nahi badalte', () => {
+        const byName = Object.fromEntries(upiApps_js_1.UPI_APPS.map((a) => [a.name, a]));
+        (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.GPay)).toBe('tez://upi/pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
+        (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.PhonePe)).toContain('phonepe://pay?pa=');
+        (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.Paytm)).toContain('paytmmp://pay?pa=');
+        (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.BHIM)).toContain('bhim://pay?pa=');
+        (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.Navi)).toBe(uri); // Navi scheme documented nahi, package intent use hota hai
+    });
+    (0, vitest_1.it)('non-upi URI as-is rehta hai', () => {
+        (0, vitest_1.expect)((0, upiApps_js_1.androidIntentUrl)('https://example.com/pay', 'com.phonepe.app')).toBe('https://example.com/pay');
+        (0, vitest_1.expect)((0, upiApps_js_1.androidIntentUrl)('', 'com.phonepe.app')).toBe('');
+    });
+});

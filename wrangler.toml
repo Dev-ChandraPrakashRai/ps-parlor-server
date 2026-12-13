@@ -7,6 +7,14 @@
 #   npx wrangler secret put JWT_REFRESH_SECRET
 # Optional secrets when configured: GOOGLE_CLIENT_ID, WHATSAPP_TOKEN,
 # WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_VERIFY_TOKEN, SMTP_USER, SMTP_PASS.
+# Payment provider layer (OFF/manual by default; no values committed here):
+#   vars:    PAYMENT_MODE, PAYMENT_RETURN_ORIGIN, PAYMENT_OBSERVER_ENABLED,
+#            YOUPI_ENABLED, YOUPI_API_URL, YOUPI_MERCHANT_ID
+#   secrets: YOUPI_API_KEY, YOUPI_WEBHOOK_SECRET
+#            (npx wrangler secret put YOUPI_API_KEY / YOUPI_WEBHOOK_SECRET)
+# YouPI activates only when YOUPI_ENABLED=true and all YOUPI_* are present.
+# NOTE: changing env vars/secrets needs a fresh Durable Object instance
+# (worker.mjs doStub idFromName) before the running app picks them up.
 name = "novyx"
 main = "cloudflare/worker.mjs"
 compatibility_date = "2025-11-01"

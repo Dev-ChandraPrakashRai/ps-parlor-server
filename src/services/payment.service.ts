@@ -1,8 +1,12 @@
 import {Types} from 'mongoose';
 import {Booking,Payment,PaymentAttempt} from '../models';
+import {env} from '../config/env';
 import {notify} from './notification.service';
 import {notifyAdminPush} from './push.service';
 import {overlaps} from '../utils/time';
+import {PaymentProvider,PaymentProviderError} from './providers/payment-provider.interface';
+import {manualUpiAdapter} from './providers/manual-upi.adapter';
+import {YouPiAdapter} from './providers/youpi.adapter';
 
 // ── NOVYX UPI payment engine ────────────────────────────────────────────────
 // The recipient VPA (chandrarai655@naviaxis) is a PERSONAL Navi UPI id, not
@@ -177,16 +181,70 @@ export async function activeAttempt(bookingId:any){
   return PaymentAttempt.findOne({bookingId,status:{$in:ACTIVE_ATTEMPT_STATUSES}}).sort({createdAt:-1});
 }
 
-async function createAttempt(booking:any,config:ResolvedPaymentConfig,now=new Date()){
-  return PaymentAttempt.create({
+// ── provider adapter hook ───────────────────────────────────────────────────
+// Default provider is manual UPI (current flow). YouPI is used only when
+// YOUPI_ENABLED=true with full config (env.youpiEnabled). Gateway creation
+// failure NEVER breaks the manual QR flow: the attempt stays manual_upi and
+// the failure is recorded in failureReason for admin visibility.
+export function resolvePaymentProvider():PaymentProvider{
+  return env.youpiEnabled?new YouPiAdapter():manualUpiAdapter;
+}
+export async function attachGatewayToAttempt(attempt:any,booking:any,
+  provider:PaymentProvider=resolvePaymentProvider()):
+  Promise<{attached:boolean;provider:string;error?:string}>{
+  if(provider.name==='manual_upi'||!provider.isEnabled()){
+    if(!attempt.gatewayPaymentId) attempt.paymentProvider='manual_upi';
+    return{attached:false,provider:'manual_upi'};
+  }
+  try{
+    const r=await provider.createPayment({
+      attemptId:String(attempt._id),bookingId:String(booking._id),
+      bookingCode:booking.code,amountPaise:attempt.amountPaise,
+      currency:'INR',method:'MANUAL_UPI'});
+    attempt.paymentProvider='youpi';
+    attempt.merchantId=r.merchantId;
+    attempt.gatewayPaymentId=r.gatewayPaymentId;
+    attempt.gatewayOrderId=r.gatewayOrderId;
+    attempt.gatewayCheckoutUrl=r.checkoutUrl;
+    attempt.gatewayStatus=r.gatewayStatus;
+    attempt.gatewayUpdatedAt=new Date();
+    attempt.currency=r.currency;
+    attempt.paymentMethod=r.paymentMethod;
+    attempt.idempotencyKey=attempt.idempotencyKey||String(attempt._id);
+    attempt.failureReason=undefined;
+    await attempt.save();
+    return{attached:true,provider:'youpi'};
+  }catch(e:any){
+    const code=e instanceof PaymentProviderError?e.code:'UNKNOWN';
+    if(!attempt.gatewayPaymentId){
+      attempt.paymentProvider='manual_upi'; // manual QR flow continues
+      attempt.gatewayStatus='CREATE_FAILED';
+    }
+    attempt.failureReason=`YOUPI_${code}: ${String(e?.message||e).slice(0,280)}`;
+    try{ await attempt.save(); }catch{ /* attempt already persisted; QR flow unaffected */ }
+    return{attached:false,provider:'manual_upi',error:attempt.failureReason};
+  }
+}
+
+async function createAttempt(booking:any,config:ResolvedPaymentConfig,now=new Date(),
+  provider?:PaymentProvider,attachGateway=true){
+  const attemptId=new Types.ObjectId();
+  const attempt:any=await PaymentAttempt.create({
+    _id:attemptId,
     bookingId:booking._id,customerId:booking.userId,
     amountPaise:amountPaiseOf(booking),
     recipientVpaSnapshot:config.recipientVpa||undefined,
     recipientNameSnapshot:config.registeredName||undefined,
     paymentMode:config.paymentMode,
+    paymentProvider:'manual_upi',
+    currency:'INR',paymentMethod:'MANUAL_UPI',
+    verificationStatus:'unverified',reconciliationStatus:'none',
+    idempotencyKey:String(attemptId),
     status:'awaiting_payment',
     expiresAt:new Date(now.getTime()+PAYMENT_ATTEMPT_TTL_MS),
   });
+  if(attachGateway) await attachGatewayToAttempt(attempt,booking,provider);
+  return attempt;
 }
 
 // Expire an unclaimed attempt past its window and release the slot: booking
@@ -206,7 +264,8 @@ export async function expireAttemptIfNeeded(booking:any,attempt:any,now=new Date
 // attempt is returned as-is (same expiry, same snapshot). Returns
 // {attempt,config,expired} — expired=true means the window lapsed unclaimed
 // and the route answers 410 ATTEMPT_EXPIRED.
-export async function getOrCreatePaymentAttempt(booking:any,parlor:any,now=new Date()){
+export async function getOrCreatePaymentAttempt(booking:any,parlor:any,now=new Date(),
+  deps:{provider?:PaymentProvider}={}){
   const config=resolvePaymentConfig(parlor);
   if(booking.paymentStatus==='paid')
     return {attempt:await latestAttempt(booking._id),config,expired:false,alreadyPaid:true};
@@ -214,6 +273,11 @@ export async function getOrCreatePaymentAttempt(booking:any,parlor:any,now=new D
   if(active){
     if(await expireAttemptIfNeeded(booking,active,now))
       return {attempt:active,config,expired:true,alreadyPaid:false};
+    // Idempotent gateway retry: an awaiting attempt without a gateway
+    // session (created before YouPI was enabled, or create failed) retries
+    // with the same orderId/idempotency key. No-op when YouPI is disabled.
+    if(active.status==='awaiting_payment'&&!active.gatewayPaymentId)
+      await attachGatewayToAttempt(active,booking,deps.provider);
     return {attempt:active,config,expired:false,alreadyPaid:false};
   }
   if(booking.status==='expired'||booking.status==='payment_failed')
@@ -224,7 +288,7 @@ export async function getOrCreatePaymentAttempt(booking:any,parlor:any,now=new D
       `Booking ${booking.code} is not awaiting UPI payment (${booking.status}/${booking.paymentStatus})`);
   if(!config.recipientVpa)
     throw paymentErr(503,'CONFIG_MISSING','UPI ID is not set yet. Admin can set it in Admin > Settings.');
-  const attempt=await createAttempt(booking,config,now);
+  const attempt=await createAttempt(booking,config,now,deps.provider);
   if(booking.paymentStatus==='pending'){
     booking.paymentStatus='upi_pending'; booking.paymentMethod='upi';
     booking.version=(booking.version||1)+1; await booking.save();
@@ -280,7 +344,8 @@ export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new 
   }else{
     // No attempt yet (or last one rejected/refunded): create one so the claim
     // is always tracked, even when the booking itself already expired.
-    attempt=await createAttempt(booking,config,now);
+    // No gateway session here: the money is already claimed manually.
+    attempt=await createAttempt(booking,config,now,undefined,false);
     if(['expired','payment_failed','cancelled'].includes(booking.status)) late=true;
   }
   if(['expired','payment_failed','cancelled'].includes(booking.status)) late=true;
@@ -288,6 +353,8 @@ export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new 
   attempt.transactionReference=utr;
   attempt.claimedAt=now;
   attempt.status=late?'reconciliation_required':'verification_pending';
+  attempt.verificationStatus='verification_pending';
+  attempt.reconciliationStatus=late?'required':'pending';
   await attempt.save();
 
   booking.paymentMethod='upi';
@@ -355,7 +422,9 @@ export async function verifyPayment(booking:any,attempt:any,
     const conflict=await findReconcileConflict(booking);
     if(conflict){
       if(attempt&&attempt.status!=='reconciliation_required'){
-        attempt.status='reconciliation_required'; await attempt.save();
+        attempt.status='reconciliation_required';
+        attempt.verificationStatus='verification_pending';
+        attempt.reconciliationStatus='required'; await attempt.save();
       }
       throw paymentErr(422,'RECONCILE_CONFLICT',
         `Slot ab ${conflict.code} ke paas hai — booking revive nahi ho sakti, refund karo`);
@@ -363,6 +432,8 @@ export async function verifyPayment(booking:any,attempt:any,
   }
   if(attempt&&attempt.status!=='verified'){
     attempt.status='verified';
+    attempt.verificationStatus='verified';
+    attempt.reconciliationStatus='reconciled';
     attempt.verifiedAt=new Date();
     attempt.verifiedBy=opts.verifiedBy||'admin';
     attempt.rejectionReason=undefined;
@@ -389,6 +460,7 @@ export async function rejectPayment(booking:any,attempt:any,reason?:string,
   opts:{notifyUser?:boolean}={}){
   if(attempt&&attempt.status!=='rejected'){
     attempt.status='rejected';
+    attempt.verificationStatus='rejected';
     attempt.rejectionReason=reason||'Payment could not be verified';
     await attempt.save();
   }
@@ -407,6 +479,7 @@ export async function rejectPayment(booking:any,attempt:any,reason?:string,
 export async function refundPayment(booking:any,attempt:any,note?:string){
   if(attempt&&attempt.status!=='refunded'){
     attempt.status='refunded';
+    attempt.reconciliationStatus='reconciled';
     if(note) attempt.rejectionReason=note;
     await attempt.save();
   }
@@ -461,7 +534,9 @@ export async function syncAttemptVerified(booking:any,reference?:string){
   const attempt:any=await activeAttempt(booking._id)||await latestAttempt(booking._id);
   if(!attempt||attempt.status==='verified') return attempt;
   if(reference&&!attempt.transactionReference) attempt.transactionReference=reference;
-  attempt.status='verified'; attempt.verifiedAt=new Date(); attempt.verifiedBy='admin';
+  attempt.status='verified'; attempt.verificationStatus='verified';
+  attempt.reconciliationStatus='reconciled';
+  attempt.verifiedAt=new Date(); attempt.verifiedBy='admin';
   attempt.rejectionReason=undefined;
   await attempt.save();
   return attempt;
@@ -469,7 +544,7 @@ export async function syncAttemptVerified(booking:any,reference?:string){
 export async function syncAttemptRejected(booking:any,reason?:string){
   const attempt:any=await activeAttempt(booking._id)||await latestAttempt(booking._id);
   if(!attempt||attempt.status==='rejected') return attempt;
-  attempt.status='rejected';
+  attempt.status='rejected'; attempt.verificationStatus='rejected';
   attempt.rejectionReason=reason||'Payment could not be verified';
   await attempt.save();
   return attempt;
