@@ -1,7 +1,11 @@
 /* NOVYX Admin service worker.
-   Shell: navigations network-first with cache fallback; static assets
-   stale-while-revalidate. /api/ is NEVER cached. Push -> notification. */
-const CACHE = 'novyx-admin-v1'
+   - /api/ + socket.io: NEVER cached (live data always from network).
+   - Hashed build assets (/assets/*) + fonts: cache-first (immutable names,
+     a new deploy = new filenames).
+   - Navigations (app shell): network-first, cache fallback offline.
+   - Everything else same-origin: stale-while-revalidate.
+   Push -> notification. */
+const CACHE = 'novyx-admin-v2'
 const SCOPE = self.registration.scope // e.g. https://host/admin/
 
 self.addEventListener('install', (e) => {
@@ -35,6 +39,20 @@ self.addEventListener('fetch', (e) => {
           return res
         })
         .catch(() => caches.match(SCOPE)),
+    )
+    return
+  }
+
+  const immutable = url.pathname.includes('/assets/') || url.pathname.includes('/fonts/')
+  if (immutable) {
+    e.respondWith(
+      caches.match(e.request).then((cached) => cached || fetch(e.request).then((res) => {
+        if (res.ok) {
+          const copy = res.clone()
+          caches.open(CACHE).then((c) => c.put(e.request, copy)).catch(() => {})
+        }
+        return res
+      })),
     )
     return
   }

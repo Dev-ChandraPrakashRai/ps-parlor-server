@@ -113,7 +113,7 @@ export class NovyxServer {
 }
 
 function doStub(env) {
-  return env.NOVYX_SERVER.get(env.NOVYX_SERVER.idFromName('novyx-v5'));
+  return env.NOVYX_SERVER.get(env.NOVYX_SERVER.idFromName('novyx-v6'));
 }
 
 export default {
@@ -128,7 +128,20 @@ export default {
     }
     // Workers Assets serves real files; anything else is an SPA route.
     const asset = await env.ASSETS.fetch(request);
-    if (asset.status !== 404) return asset;
+    if (asset.status !== 404) {
+      // Hashed build assets never change -> cache forever. Fonts/game
+      // covers/icons change rarely. HTML always revalidates so new
+      // deploys show immediately.
+      const h = new Headers(asset.headers);
+      if (/\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.(js|css)$/.test(url.pathname)) {
+        h.set('Cache-Control', 'public, max-age=31536000, immutable');
+      } else if (/\.(woff2|jpg|jpeg|png|svg|webp)$/.test(url.pathname)) {
+        h.set('Cache-Control', 'public, max-age=604800, stale-while-revalidate=86400');
+      } else if (url.pathname.endsWith('.html') || url.pathname.endsWith('/')) {
+        h.set('Cache-Control', 'no-cache');
+      }
+      return new Response(asset.body, { status: asset.status, headers: h });
+    }
     const fallback = url.pathname.startsWith('/admin/')
       ? '/admin/index.html'
       : '/index.html';

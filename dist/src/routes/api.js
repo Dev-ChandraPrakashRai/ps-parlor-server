@@ -25,6 +25,7 @@ const walkin_service_1 = require("../services/walkin.service");
 const push_service_1 = require("../services/push.service"); // admin PWA push, fire-and-forget, no phone/UTR in payload
 exports.api = (0, express_1.Router)();
 const ok = (res, d) => res.json({ data: d });
+const pub = (res, sec = 60) => res.set('Cache-Control', `public, max-age=${sec}, stale-while-revalidate=${sec * 5}`);
 const reg = zod_1.z.object({ name: zod_1.z.string().min(2), phone: zod_1.z.string().regex(/^[6-9]\d{9}$/), email: zod_1.z.string().email().optional().or(zod_1.z.literal('')), password: zod_1.z.string().min(8) });
 exports.api.post('/auth/register', async (req, res, next) => { try {
     const b = reg.parse(req.body);
@@ -39,6 +40,7 @@ catch (e) {
 const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, age: u.age, phoneSet: !!u.phoneSet, avatar: u.avatar, role: u.role });
 const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 exports.api.get('/config/public', async (_req, res, next) => { try {
+    pub(res, 60);
     const p = await models_1.Parlor.findOne();
     ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
 }
@@ -145,7 +147,8 @@ catch (e) {
     next(e);
 } });
 exports.api.get('/parlors', async (_req, res, next) => { try {
-    ok(res, await models_1.Parlor.find({ status: 'active' }));
+    pub(res, 60);
+    ok(res, await models_1.Parlor.find({ status: 'active' }).lean());
 }
 catch (e) {
     next(e);
@@ -185,6 +188,7 @@ catch (e) {
     next(e);
 } });
 exports.api.get('/experiences', async (_req, res, next) => { try {
+    pub(res, 30);
     ok(res, await (0, experience_service_1.listExperiences)());
 }
 catch (e) {
@@ -204,7 +208,8 @@ exports.api.get('/games', async (req, res, next) => { try {
         q.genre = req.query.genre;
     if (req.query.console)
         q.consoleSlugs = req.query.console;
-    ok(res, await models_1.Game.find(q));
+    pub(res, 120);
+    ok(res, await models_1.Game.find(q).lean());
 }
 catch (e) {
     next(e);
@@ -216,7 +221,8 @@ catch (e) {
     next(e);
 } });
 exports.api.get('/offers', async (_req, res, next) => { try {
-    ok(res, await models_1.Coupon.find({ active: true, endsAt: { $gte: new Date() } }));
+    pub(res, 60);
+    ok(res, await models_1.Coupon.find({ active: true, endsAt: { $gte: new Date() } }).lean());
 }
 catch (e) {
     next(e);
