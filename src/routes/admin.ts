@@ -472,6 +472,45 @@ admin.post('/bookings/qr-lookup',async(req,res,next)=>{try{
   if(b.date!==istToday()) reasons.push(`Booking is for ${b.date}, not today`);
   ok(res,{booking:detail,eligibleForCheckIn:reasons.length===0&&b.status==='confirmed',blockingReasons:reasons,allowedActions:allowedActions(b)});
 }catch(e){next(e)}});
+// QR scan -> slot activate (check-in). Idempotent: scanning an already-active
+// booking returns alreadyActive instead of an error/duplicate. Activation
+// time is recorded in checkedInAt; the slot runs until booking.end (IST).
+admin.post('/bookings/qr-activate',async(req,res,next)=>{try{
+  const raw=String(req.body?.token||req.body?.code||req.body?.bookingCode||'').trim();
+  if(!raw) return res.status(400).json({error:'MISSING_CODE',message:'QR token ya booking code bhejo'});
+  let b:any=await Booking.findOne({qrToken:raw});
+  if(!b) b=await Booking.findOne({code:raw.toUpperCase()});
+  if(!b) return res.status(404).json({error:'NOT_FOUND',message:'Is QR/code ki koi booking nahi mili — galat QR ho sakta hai'});
+  const detail=async()=>bookingDetail(String(b._id));
+  if(b.status==='checked_in') return ok(res,{booking:await detail(),activated:false,alreadyActive:true,message:'Slot pehle se active hai'});
+  if(b.status==='cancelled') return res.status(422).json({error:'BOOKING_CANCELLED',message:'Ye booking cancel ho chuki hai',booking:await detail()});
+  if(b.status==='completed') return res.status(422).json({error:'BOOKING_COMPLETED',message:'Ye booking pehle hi complete ho chuki hai',booking:await detail()});
+  if(b.status==='expired'||b.status==='payment_failed') return res.status(422).json({error:'BOOKING_EXPIRED',message:'Ye booking expire ho chuki hai',booking:await detail()});
+  if(b.date!==istToday()) return res.status(422).json({error:'NOT_TODAY',message:`Ye booking ${b.date} ki hai, aaj ki nahi`,booking:await detail()});
+  if(b.paymentStatus==='upi_pending'||(b.status==='pending'&&b.paymentStatus==='pending')) return res.status(422).json({error:'PAYMENT_PENDING',message:'Payment verify nahi hua — pehle Mark Paid karo, phir activate hoga',booking:await detail()});
+  if(b.status!=='confirmed'&&b.status!=='pending') return res.status(422).json({error:'CANNOT_ACTIVATE',message:`${b.status} booking activate nahi ho sakti`,booking:await detail()});
+  b.status='checked_in'; b.checkedInAt=new Date(); b.version=(b.version||1)+1; await b.save();
+  await notify(String(b.userId),'checkin','Slot activated',`Your slot for booking ${b.code} is now active till ${b.end}`,String(b._id));
+  ok(res,{booking:await detail(),activated:true,alreadyActive:false,message:'Slot active ho gaya'});
+}catch(e){next(e)}});
+// Live alerts feed for the admin app: poll with ?since=<ISO> (lastSeen).
+// Events: new booking, UPI payment claimed (verify needed), payment collected.
+admin.get('/alerts',async(req,res,next)=>{try{
+  const sinceRaw=String(req.query.since||''); const since=sinceRaw?new Date(sinceRaw):new Date(Date.now()-60000);
+  const valid=!isNaN(since.getTime()); const from=valid?since:new Date(Date.now()-60000);
+  const [newBookings,claimed,pays,pendingUpi]=await Promise.all([
+    popBooking(Booking.find({createdAt:{$gt:from},status:{$ne:'cancelled'}}).sort({createdAt:1}).limit(20)),
+    popBooking(Booking.find({paymentClaimedAt:{$gt:from},paymentStatus:'upi_pending'}).sort({paymentClaimedAt:1}).limit(20)),
+    Payment.find({createdAt:{$gt:from},status:'paid',kind:'collection'}).sort({createdAt:1}).limit(20).populate({path:'bookingId',select:'code'}),
+    Booking.countDocuments({paymentStatus:'upi_pending',status:{$ne:'cancelled'}}),
+  ]);
+  const events=[
+    ...newBookings.map((b:any)=>({id:`booking-${b._id}`,type:'booking',at:b.createdAt,title:'Nayi booking aayi',text:`${b.code} · ${b.userId?.name||'Customer'} · ${b.date} ${b.start}–${b.end} · ₹${b.total} · ${b.paymentStatus}`})),
+    ...claimed.map((b:any)=>({id:`claim-${b._id}-${new Date(b.paymentClaimedAt).getTime()}`,type:'payment_claimed',at:b.paymentClaimedAt,title:'UPI payment aaya — verify karo',text:`${b.code} · ${b.userId?.name||'Customer'} · ₹${b.total}`})),
+    ...pays.map((p:any)=>({id:`payment-${p._id}`,type:'payment',at:p.createdAt,title:'Payment mil gaya',text:`₹${p.amount} · ${p.method||''} · ${p.bookingId?.code||''}`})),
+  ].sort((a,b)=>new Date(a.at).getTime()-new Date(b.at).getTime());
+  ok(res,{events,pendingUpi,serverNow:new Date().toISOString()});
+}catch(e){next(e)}});
 admin.post('/bookings/:id/reject-payment',async(req,res,next)=>{try{
   const b:any=await findBookingDoc(req.params.id); if(!b) return res.status(404).json({error:'NOT_FOUND'});
   if(b.paymentStatus!=='upi_pending') return res.status(400).json({error:'NOT_UPI_PENDING'});
