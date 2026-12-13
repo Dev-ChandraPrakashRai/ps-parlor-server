@@ -992,6 +992,42 @@ exports.admin.put('/experiences/:slug', async (req, res, next) => {
         next(e);
     }
 });
+// ── QR scan match report ────────────────────────────────────────────────────
+// Admin scan par server sab match karta hai: booking ID/code, customer
+// naam/phone/email, slot timing (early/in-slot/late), payment paid,
+// station/game. allMatched tabhi true jab activate ho sakta hai (early
+// warning ke sath allowed — admin faisla karega; late/unpaid/cancelled nahi).
+function qrMatchReport(detail) {
+    const today = istToday(), nowMin = (0, admin_booking_service_1.istNowMinutes)();
+    const startMin = detail.startMin ?? (0, time_1.toMinutes)(detail.start), endMin = detail.endMin ?? (0, time_1.toMinutes)(detail.end);
+    let timing = 'in_slot', timingMessage = 'Abhi slot ke time ke andar hai';
+    if (detail.date !== today) {
+        timing = 'not_today';
+        timingMessage = `Booking ${detail.date} ki hai, aaj ki nahi`;
+    }
+    else if (nowMin < startMin) {
+        timing = 'early';
+        timingMessage = `Slot ${detail.start} se hai — abhi ${startMin - nowMin} min pehle aaye hain`;
+    }
+    else if (nowMin >= endMin) {
+        timing = 'late';
+        timingMessage = `Slot ${detail.end} par khatam ho chuka hai`;
+    }
+    const paid = detail.paymentStatus === 'paid';
+    const checks = [
+        { key: 'booking', label: 'Booking ID match', ok: true, detail: detail.code },
+        { key: 'customer', label: 'Customer match', ok: !!detail.userId?.name, detail: [detail.userId?.name, detail.userId?.phone, detail.userId?.email].filter(Boolean).join(' · ') },
+        { key: 'timing', label: 'Slot timing', ok: timing === 'in_slot' || timing === 'early', detail: `${detail.date} ${detail.start}–${detail.end} · ${timingMessage}` },
+        { key: 'payment', label: 'Payment paid', ok: paid, detail: paid ? 'Paid ✓' : `Payment status: ${detail.paymentStatus}` },
+        { key: 'station', label: 'Station / game', ok: !!detail.stationId?.name, detail: [detail.stationId?.name, (detail.gameIds || []).map((g) => g.title || g).join(', ')].filter(Boolean).join(' · ') },
+    ];
+    return { bookingCode: detail.code,
+        customer: { name: detail.userId?.name || '', phone: detail.userId?.phone || '', email: detail.userId?.email || '' },
+        date: detail.date, start: detail.start, end: detail.end, timing, timingMessage,
+        paymentStatus: detail.paymentStatus, paid,
+        station: detail.stationId?.name || '', games: (detail.gameIds || []).map((g) => g.title || String(g)),
+        checks, allMatched: checks.every(c => c.ok) };
+}
 exports.admin.post('/bookings/qr-lookup', async (req, res, next) => {
     try {
         const { token, bookingCode } = req.body || {};
@@ -1010,11 +1046,14 @@ exports.admin.post('/bookings/qr-lookup', async (req, res, next) => {
             reasons.push('Already checked in');
         if (b.status === 'completed')
             reasons.push('Booking already completed');
-        if (b.paymentStatus === 'upi_pending')
-            reasons.push('UPI payment not verified yet');
+        if (b.paymentStatus !== 'paid')
+            reasons.push('Payment paid nahi hai — pehle verify/Mark Paid karo');
         if (b.date !== istToday())
             reasons.push(`Booking is for ${b.date}, not today`);
-        ok(res, { booking: detail, eligibleForCheckIn: reasons.length === 0 && b.status === 'confirmed', blockingReasons: reasons, allowedActions: allowedActions(b) });
+        const match = qrMatchReport(detail);
+        if (match.timing === 'late')
+            reasons.push(match.timingMessage);
+        ok(res, { booking: detail, match, eligibleForCheckIn: reasons.length === 0 && b.status === 'confirmed', blockingReasons: reasons, allowedActions: allowedActions(b) });
     }
     catch (e) {
         next(e);
@@ -1033,27 +1072,43 @@ exports.admin.post('/bookings/qr-activate', async (req, res, next) => {
             b = await models_1.Booking.findOne({ code: raw.toUpperCase() });
         if (!b)
             return res.status(404).json({ error: 'NOT_FOUND', message: 'Is QR/code ki koi booking nahi mili — galat QR ho sakta hai' });
+        // Token + code dono aaye to dono ek hi booking ke hone chahiye.
+        const wantCode = String(req.body?.bookingCode || req.body?.code || '').trim().toUpperCase();
+        if (req.body?.token && wantCode && wantCode !== b.code)
+            return res.status(400).json({ error: 'TOKEN_MISMATCH', message: 'QR token aur booking code match nahi karte — activate nahi hua' });
         const detail = async () => bookingDetail(String(b._id));
-        if (b.status === 'checked_in')
-            return ok(res, { booking: await detail(), activated: false, alreadyActive: true, message: 'Slot pehle se active hai' });
+        const fail = async (status, error, message) => {
+            const d = await detail();
+            return res.status(status).json({ error, message, booking: d, match: qrMatchReport(d), activated: false });
+        };
+        if (b.status === 'checked_in') {
+            const d = await detail();
+            return ok(res, { booking: d, match: qrMatchReport(d), activated: false, alreadyActive: true, message: 'Slot pehle se active hai' });
+        }
         if (b.status === 'cancelled')
-            return res.status(422).json({ error: 'BOOKING_CANCELLED', message: 'Ye booking cancel ho chuki hai', booking: await detail() });
+            return fail(422, 'BOOKING_CANCELLED', 'Ye booking cancel ho chuki hai — activate nahi hoga');
         if (b.status === 'completed')
-            return res.status(422).json({ error: 'BOOKING_COMPLETED', message: 'Ye booking pehle hi complete ho chuki hai', booking: await detail() });
+            return fail(422, 'BOOKING_COMPLETED', 'Ye booking pehle hi complete ho chuki hai');
         if (b.status === 'expired' || b.status === 'payment_failed')
-            return res.status(422).json({ error: 'BOOKING_EXPIRED', message: 'Ye booking expire ho chuki hai', booking: await detail() });
+            return fail(422, 'BOOKING_EXPIRED', 'Ye booking expire ho chuki hai — activate nahi hoga');
         if (b.date !== istToday())
-            return res.status(422).json({ error: 'NOT_TODAY', message: `Ye booking ${b.date} ki hai, aaj ki nahi`, booking: await detail() });
-        if (b.paymentStatus === 'upi_pending' || (b.status === 'pending' && b.paymentStatus === 'pending'))
-            return res.status(422).json({ error: 'PAYMENT_PENDING', message: 'Payment verify nahi hua — pehle Mark Paid karo, phir activate hoga', booking: await detail() });
-        if (b.status !== 'confirmed' && b.status !== 'pending')
-            return res.status(422).json({ error: 'CANNOT_ACTIVATE', message: `${b.status} booking activate nahi ho sakti`, booking: await detail() });
+            return fail(422, 'NOT_TODAY', `Ye booking ${b.date} ki hai, aaj ki nahi — activate nahi hoga`);
+        const endMin = b.endMin ?? (0, time_1.toMinutes)(b.end);
+        if ((0, admin_booking_service_1.istNowMinutes)() >= endMin)
+            return fail(422, 'SLOT_OVER', `Slot ${b.end} par khatam ho chuka hai — activate nahi hoga`);
+        if (b.paymentStatus !== 'paid')
+            return fail(422, 'PAYMENT_PENDING', 'Payment paid nahi hai — pehle verify/Mark Paid karo, phir activate hoga');
+        if (b.status !== 'confirmed')
+            return fail(422, 'CANNOT_ACTIVATE', `${b.status} booking activate nahi ho sakti`);
         b.status = 'checked_in';
         b.checkedInAt = new Date();
         b.version = (b.version || 1) + 1;
         await b.save();
         await (0, notification_service_1.notify)(String(b.userId), 'checkin', 'Slot activated', `Your slot for booking ${b.code} is now active till ${b.end}`, String(b._id));
-        ok(res, { booking: await detail(), activated: true, alreadyActive: false, message: 'Slot active ho gaya' });
+        const d = await detail();
+        const match = qrMatchReport(d);
+        ok(res, { booking: d, match, activated: true, alreadyActive: false,
+            message: match.timing === 'early' ? `Slot Activate Ho Gaya (slot ${b.start} se hai — thoda pehle shuru)` : 'Slot Activate Ho Gaya' });
     }
     catch (e) {
         next(e);
