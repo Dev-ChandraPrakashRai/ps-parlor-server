@@ -363,7 +363,7 @@ async function raiseAdminAlert(obs:any,caseDoc:any){
   try{
     await AdminAlert.create({
       type:'connect_evidence',title,
-      body:`${obs.matchStatus} · ${obs.receivingAccountId} · ${obs.reference||'no reference'} — admin verification required, booking NOT auto-paid`,
+      body:`${obs.matchStatus} · ${obs.sourceApp||obs.source||'observer'} · ${obs.receivingAccountId} · ${obs.reference||'no reference'} — admin verification required, booking NOT auto-paid`,
       severity:obs.matchStatus==='AMBIGUOUS'?'warning':'info',
       dedupeKey:`connect-evidence-${obs._id}`,
       observationId:obs._id,caseId:caseDoc?._id,
@@ -401,7 +401,8 @@ export async function ingestEvidence(input:EvidenceInput,device:any|null,
   const reference=normRef(input?.reference||parsed.reference);
   const receivingAccount=input?.receivingAccount
     ?String(input.receivingAccount).trim().toLowerCase():undefined;
-  const source=input?.source||input?.sourceApp||undefined;
+  const sourceApp=(input?.sourceApp||input?.source||undefined)?.toString().trim().toLowerCase().slice(0,40)||undefined;
+  const source=sourceApp;
   const classification=input?.classification
     ?String(input.classification).trim().toUpperCase():undefined;
   const payloadHash=sha256Hex(JSON.stringify({
@@ -473,7 +474,7 @@ export async function ingestEvidence(input:EvidenceInput,device:any|null,
   let obs:any;
   try{
     obs=await PaymentObservation.create({
-      eventId,deviceId:device?.deviceId,source:source||(device?'notification':'statement'),
+      eventId,deviceId:device?.deviceId,source:source||(device?'notification':'statement'),sourceApp,
       receivingAccountId,receivingAccount,amountPaise,currency:'INR',reference,
       payerName:input?.payerName||input?.senderName||parsed.payerName,
       payerVpa:input?.payerVpa||parsed.payerVpa,
@@ -518,6 +519,7 @@ export async function ingestEvidence(input:EvidenceInput,device:any|null,
 }
 export const publicObservation=(o:any)=>({
   id:String(o._id),eventId:o.eventId,deviceId:o.deviceId||null,source:o.source,
+  sourceApp:o.sourceApp||o.source||null,appPackage:o.appPackage||null,
   receivingAccountId:o.receivingAccountId,receivingAccount:o.receivingAccount||null,
   amountPaise:o.amountPaise,currency:o.currency,reference:o.reference||null,
   payerName:o.payerName||null,payerVpa:o.payerVpa||null,

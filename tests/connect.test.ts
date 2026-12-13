@@ -412,6 +412,30 @@ describe('android contract alignment',()=>{
     expect(batch.json.data.accepted).toEqual(['android-evt-legacy']);
     expect(batch.json.data.results[0].ok).toBe(true);
   });
+  it('v1.1.0 multi-app sourceApp stored + exposed, strict app sends no rawText',async()=>{
+    const sign={sign:androidDeviceId,signKey:androidKeys.privateKey};
+    const now=Date.now();
+    const batch=await req('POST','/api/connect/evidence/batch',{...sign,body:{
+      deviceId:androidDeviceId,events:[
+        {id:'android-evt-phonepe',sourceApp:'phonepe',source:'phonepe',
+         appPackage:'com.phonepe.app',classification:'INCOMING',amountPaise:7000,
+         senderName:'RAHUL',postedAt:now,observedAt:now},
+        {id:'android-evt-whatsapp',sourceApp:'whatsapp',source:'whatsapp',
+         appPackage:'com.whatsapp',classification:'INCOMING',amountPaise:7000,
+         postedAt:now,observedAt:now}]}});
+    expect(batch.status).toBe(200);
+    expect(batch.json.data.accepted).toEqual(['android-evt-phonepe','android-evt-whatsapp']);
+    const obs:any[]=await PaymentObservation.find(
+      {eventId:{$in:['android-evt-phonepe','android-evt-whatsapp']}}).sort({eventId:1});
+    expect(obs.map(o=>o.sourceApp)).toEqual(['phonepe','whatsapp']);
+    expect(obs[1].rawText).toBeFalsy(); // WhatsApp chat text kabhi store nahi
+    const list=await req('GET','/api/admin/connect/evidence',{admin:true});
+    expect(list.status).toBe(200);
+    const rows=list.json.data.evidence||list.json.data;
+    const wa=rows.find((r:any)=>r.eventId==='android-evt-whatsapp');
+    expect(wa.sourceApp).toBe('whatsapp');
+    expect(wa.appPackage).toBe('com.whatsapp');
+  });
 });
 
 describe('revoke',()=>{
