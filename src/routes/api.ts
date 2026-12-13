@@ -5,6 +5,7 @@ import {slotsFor,createHold,stationsAvailability} from '../services/availability
 import {findOrCreateEmailUser,normalizeEmail} from '../services/google-user.service';
 import {isValidWalkinCode} from '../services/walkin.service';
 import {notifyAdminPush} from '../services/push.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
+import {buildUpiUri,resolvePaymentConfig,getOrCreatePaymentAttempt,paymentStatusFor,claimUpiPayment,bookingSummary,amountPaiseOf} from '../services/payment.service';
 export const api=Router(); const ok=(res:any,d:any)=>res.json({data:d});
 const pub=(res:any,sec=60)=>res.set('Cache-Control',`public, max-age=${sec}, stale-while-revalidate=${sec*5}`);
 const reg=z.object({name:z.string().min(2),phone:z.string().regex(/^[6-9]\d{9}$/),email:z.string().email().optional().or(z.literal('')),password:z.string().min(8)});
@@ -75,8 +76,51 @@ api.post('/bookings/:id/reschedule',requireAuth,async(req:Authed,res,next)=>{try
 api.post('/payments/create-order',requireAuth,async(req:Authed,res,next)=>{try{ const b:any=await Booking.findOne({_id:req.body.bookingId,userId:req.user!.id}); if(!b) return res.status(404).json({error:'NOT_FOUND'}); if(!env.razorpayId||!env.razorpaySecret) return res.status(503).json({error:'CONFIG_MISSING',message:'Razorpay keys not configured on server'}); const rz=new Razorpay({key_id:env.razorpayId,key_secret:env.razorpaySecret}); const order=await rz.orders.create({amount:b.total*100,currency:'INR',receipt:b.code}); const pay=await Payment.create({bookingId:b._id,userId:req.user!.id,providerOrderId:order.id,amount:b.total,status:'created'}); ok(res,{order,payment:pay,keyId:env.razorpayId}); }catch(e){next(e)}});
 api.post('/payments/verify',requireAuth,async(req:Authed,res,next)=>{try{ const {orderId,paymentId,signature,bookingId}=req.body; if(!verifyRazorpaySignature(orderId,paymentId,signature,env.razorpaySecret)) return res.status(400).json({error:'SIGNATURE_INVALID'}); const b:any=await Booking.findOne({_id:bookingId,userId:req.user!.id}); b.paymentStatus='paid'; b.status='confirmed'; await b.save(); await Payment.updateOne({providerOrderId:orderId},{$set:{providerPaymentId:paymentId,status:'paid'}}); await notify(req.user!.id,'payment','Payment successful',`Payment for booking ${b.code} confirmed`,String(b._id)); ok(res,b);}catch(e){next(e)}});
 api.post('/payments/webhook',async(req,res)=>{ const sig=req.headers['x-razorpay-signature'] as string; const exp=crypto.createHmac('sha256',env.razorpayWebhook).update(JSON.stringify(req.body)).digest('hex'); if(env.razorpayWebhook&&sig!==exp) return res.status(400).json({error:'WEBHOOK_INVALID'}); res.json({received:true}); });
-api.get('/payments/upi-details',async(_req,res,next)=>{try{ const p:any=await Parlor.findOne(); if(!p?.upiId) return res.status(503).json({error:'CONFIG_MISSING',message:'UPI ID is not set yet. Admin can set it in Admin > Settings.'}); ok(res,{upiId:p.upiId,upiName:p.upiName||p.name,parlorName:p.name}); }catch(e){next(e)}});
-api.post('/bookings/:id/upi-paid',requireAuth,async(req:Authed,res,next)=>{try{ const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id}); if(!b) return res.status(404).json({error:'NOT_FOUND'}); if(b.paymentStatus!=='upi_pending') return res.status(400).json({error:'NOT_UPI_BOOKING'}); const ref=String(req.body?.transactionReference||'').trim(); if(ref){ const dup=await Booking.findOne({paymentReference:ref,_id:{$ne:b._id}}); if(dup) return res.status(409).json({error:'DUPLICATE_REFERENCE',message:'This UTR is already used for another booking'}); b.paymentReference=ref; } b.paymentMethod='upi'; b.paymentClaimedAt=new Date(); b.version=(b.version||1)+1; await b.save(); await notify(req.user!.id,'payment','UPI payment marked','You marked UPI payment for booking '+b.code+'. The parlor will verify and confirm it.',String(b._id)); notifyAdminPush({title:'UPI payment aaya — verify karo',body:`${b.code} · ${b.date} ${b.start} · ₹${b.total}`,url:'/admin/',tag:`claim-${b._id}`}); ok(res,b); }catch(e){next(e)}});
+// ── UPI payment engine (manual QR + UTR claim; see PAYMENT-ENGINE.md) ──────
+// Personal recipient VPA => intent links unsupported (payer-app risk policy);
+// intentUri is only returned for a verified merchant configuration.
+api.get('/payments/upi-details',async(_req,res,next)=>{try{
+  const p:any=await Parlor.findOne(); const cfg=resolvePaymentConfig(p);
+  if(!cfg.recipientVpa) return res.status(503).json({error:'CONFIG_MISSING',message:'UPI ID is not set yet. Admin can set it in Admin > Settings.'});
+  ok(res,{upiId:cfg.recipientVpa,upiName:cfg.registeredName,parlorName:p.name,
+    paymentMode:cfg.paymentMode,recipientVpa:cfg.recipientVpa,registeredName:cfg.registeredName,
+    providerName:cfg.providerName,merchantIntentEnabled:cfg.merchantIntentEnabled,
+    verifiedMerchantConfiguration:cfg.verifiedMerchantConfiguration,intentSupported:cfg.intentSupported,
+    merchantQrAsset:cfg.merchantQrAsset,staticQr:cfg.staticQr});
+}catch(e){next(e)}});
+api.post('/bookings/:id/payment-attempt',requireAuth,async(req:Authed,res,next)=>{try{
+  const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id});
+  if(!b) return res.status(404).json({error:'NOT_FOUND'});
+  const parlor:any=await Parlor.findOne();
+  const {attempt,config,expired}=await getOrCreatePaymentAttempt(b,parlor);
+  if(expired) return res.status(410).json({error:'ATTEMPT_EXPIRED',
+    message:'Payment window khatam ho gaya — slot release ho gaya hai. Agar payment ho gaya hai to UTR submit karo, parlor verify karega.',
+    data:{attempt,booking:bookingSummary(b),serverNow:new Date().toISOString()}});
+  const amountPaise=attempt?.amountPaise??amountPaiseOf(b);
+  const qrUri=(attempt?.recipientVpaSnapshot||config.recipientVpa)?buildUpiUri({pa:attempt?.recipientVpaSnapshot||config.recipientVpa,
+    pn:attempt?.recipientNameSnapshot||config.registeredName||parlor?.name||'NOVYX',
+    amountPaise,tn:b.code}):null;
+  ok(res,{attempt,booking:bookingSummary(b),
+    payment:{...config,amount:amountPaise/100,amountPaise,qrUri,
+      intentUri:config.intentSupported?qrUri:null,
+      staticQr:config.staticQr,merchantQrAsset:config.merchantQrAsset},
+    serverNow:new Date().toISOString()});
+}catch(e){next(e)}});
+api.get('/bookings/:id/payment-status',requireAuth,async(req:Authed,res,next)=>{try{
+  const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id});
+  if(!b) return res.status(404).json({error:'NOT_FOUND'});
+  const {attempt,serverNow,expiresAt}=await paymentStatusFor(b);
+  ok(res,{bookingStatus:b.status,paymentStatus:b.paymentStatus,attempt,serverNow,expiresAt,
+    booking:{id:String(b._id),code:b.code,total:b.total,status:b.status,paymentStatus:b.paymentStatus}});
+}catch(e){next(e)}});
+// UTR claim: required + format-checked + duplicate-proof; never marks paid.
+api.post('/bookings/:id/upi-paid',requireAuth,async(req:Authed,res,next)=>{try{
+  const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id});
+  if(!b) return res.status(404).json({error:'NOT_FOUND'});
+  const parlor:any=await Parlor.findOne();
+  const {attempt,idempotent}=await claimUpiPayment(b,parlor,req.body?.transactionReference);
+  ok(res,{...b.toObject(),attempt,idempotent});
+}catch(e){next(e)}});
 api.get('/payments/:id',requireAuth,async(req,res,next)=>{try{ ok(res,await Payment.findById(req.params.id)); }catch(e){next(e)}});
 api.get('/notifications',requireAuth,async(req:Authed,res,next)=>{try{ ok(res,await Notification.find({userId:req.user!.id}).sort({createdAt:-1}).limit(100)); }catch(e){next(e)}});
 api.patch('/notifications/:id/read',requireAuth,async(req:Authed,res,next)=>{try{ await Notification.updateOne({_id:req.params.id,userId:req.user!.id},{$set:{read:true}}); ok(res,{read:true});}catch(e){next(e)}});

@@ -23,6 +23,7 @@ const experiences_1 = require("../config/experiences");
 const google_user_service_1 = require("../services/google-user.service");
 const walkin_service_1 = require("../services/walkin.service");
 const push_service_1 = require("../services/push.service"); // admin PWA push, fire-and-forget, no phone/UTR in payload
+const payment_service_1 = require("../services/payment.service");
 exports.api = (0, express_1.Router)();
 const ok = (res, d) => res.json({ data: d });
 const pub = (res, sec = 60) => res.set('Cache-Control', `public, max-age=${sec}, stale-while-revalidate=${sec * 5}`);
@@ -396,39 +397,77 @@ catch (e) {
 } });
 exports.api.post('/payments/webhook', async (req, res) => { const sig = req.headers['x-razorpay-signature']; const exp = crypto_1.default.createHmac('sha256', env_1.env.razorpayWebhook).update(JSON.stringify(req.body)).digest('hex'); if (env_1.env.razorpayWebhook && sig !== exp)
     return res.status(400).json({ error: 'WEBHOOK_INVALID' }); res.json({ received: true }); });
-exports.api.get('/payments/upi-details', async (_req, res, next) => { try {
-    const p = await models_1.Parlor.findOne();
-    if (!p?.upiId)
-        return res.status(503).json({ error: 'CONFIG_MISSING', message: 'UPI ID is not set yet. Admin can set it in Admin > Settings.' });
-    ok(res, { upiId: p.upiId, upiName: p.upiName || p.name, parlorName: p.name });
-}
-catch (e) {
-    next(e);
-} });
-exports.api.post('/bookings/:id/upi-paid', auth_1.requireAuth, async (req, res, next) => { try {
-    const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
-    if (!b)
-        return res.status(404).json({ error: 'NOT_FOUND' });
-    if (b.paymentStatus !== 'upi_pending')
-        return res.status(400).json({ error: 'NOT_UPI_BOOKING' });
-    const ref = String(req.body?.transactionReference || '').trim();
-    if (ref) {
-        const dup = await models_1.Booking.findOne({ paymentReference: ref, _id: { $ne: b._id } });
-        if (dup)
-            return res.status(409).json({ error: 'DUPLICATE_REFERENCE', message: 'This UTR is already used for another booking' });
-        b.paymentReference = ref;
+// ── UPI payment engine (manual QR + UTR claim; see PAYMENT-ENGINE.md) ──────
+// Personal recipient VPA => intent links unsupported (payer-app risk policy);
+// intentUri is only returned for a verified merchant configuration.
+exports.api.get('/payments/upi-details', async (_req, res, next) => {
+    try {
+        const p = await models_1.Parlor.findOne();
+        const cfg = (0, payment_service_1.resolvePaymentConfig)(p);
+        if (!cfg.recipientVpa)
+            return res.status(503).json({ error: 'CONFIG_MISSING', message: 'UPI ID is not set yet. Admin can set it in Admin > Settings.' });
+        ok(res, { upiId: cfg.recipientVpa, upiName: cfg.registeredName, parlorName: p.name,
+            paymentMode: cfg.paymentMode, recipientVpa: cfg.recipientVpa, registeredName: cfg.registeredName,
+            providerName: cfg.providerName, merchantIntentEnabled: cfg.merchantIntentEnabled,
+            verifiedMerchantConfiguration: cfg.verifiedMerchantConfiguration, intentSupported: cfg.intentSupported,
+            merchantQrAsset: cfg.merchantQrAsset, staticQr: cfg.staticQr });
     }
-    b.paymentMethod = 'upi';
-    b.paymentClaimedAt = new Date();
-    b.version = (b.version || 1) + 1;
-    await b.save();
-    await (0, notification_service_1.notify)(req.user.id, 'payment', 'UPI payment marked', 'You marked UPI payment for booking ' + b.code + '. The parlor will verify and confirm it.', String(b._id));
-    (0, push_service_1.notifyAdminPush)({ title: 'UPI payment aaya — verify karo', body: `${b.code} · ${b.date} ${b.start} · ₹${b.total}`, url: '/admin/', tag: `claim-${b._id}` });
-    ok(res, b);
-}
-catch (e) {
-    next(e);
-} });
+    catch (e) {
+        next(e);
+    }
+});
+exports.api.post('/bookings/:id/payment-attempt', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        const parlor = await models_1.Parlor.findOne();
+        const { attempt, config, expired } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
+        if (expired)
+            return res.status(410).json({ error: 'ATTEMPT_EXPIRED',
+                message: 'Payment window khatam ho gaya — slot release ho gaya hai. Agar payment ho gaya hai to UTR submit karo, parlor verify karega.',
+                data: { attempt, booking: (0, payment_service_1.bookingSummary)(b), serverNow: new Date().toISOString() } });
+        const amountPaise = attempt?.amountPaise ?? (0, payment_service_1.amountPaiseOf)(b);
+        const qrUri = (attempt?.recipientVpaSnapshot || config.recipientVpa) ? (0, payment_service_1.buildUpiUri)({ pa: attempt?.recipientVpaSnapshot || config.recipientVpa,
+            pn: attempt?.recipientNameSnapshot || config.registeredName || parlor?.name || 'NOVYX',
+            amountPaise, tn: b.code }) : null;
+        ok(res, { attempt, booking: (0, payment_service_1.bookingSummary)(b),
+            payment: { ...config, amount: amountPaise / 100, amountPaise, qrUri,
+                intentUri: config.intentSupported ? qrUri : null,
+                staticQr: config.staticQr, merchantQrAsset: config.merchantQrAsset },
+            serverNow: new Date().toISOString() });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.api.get('/bookings/:id/payment-status', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        const { attempt, serverNow, expiresAt } = await (0, payment_service_1.paymentStatusFor)(b);
+        ok(res, { bookingStatus: b.status, paymentStatus: b.paymentStatus, attempt, serverNow, expiresAt,
+            booking: { id: String(b._id), code: b.code, total: b.total, status: b.status, paymentStatus: b.paymentStatus } });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+// UTR claim: required + format-checked + duplicate-proof; never marks paid.
+exports.api.post('/bookings/:id/upi-paid', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        const parlor = await models_1.Parlor.findOne();
+        const { attempt, idempotent } = await (0, payment_service_1.claimUpiPayment)(b, parlor, req.body?.transactionReference);
+        ok(res, { ...b.toObject(), attempt, idempotent });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.api.get('/payments/:id', auth_1.requireAuth, async (req, res, next) => { try {
     ok(res, await models_1.Payment.findById(req.params.id));
 }

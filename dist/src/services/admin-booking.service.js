@@ -14,6 +14,7 @@ const models_1 = require("../models");
 const availability_service_1 = require("./availability.service");
 const time_1 = require("../utils/time");
 const notification_service_1 = require("./notification.service");
+const payment_service_1 = require("./payment.service");
 // Admin counter operations (Admin Blueprint): mark-paid-and-activate,
 // activate, extend. All money is rupees, dates are Asia/Kolkata wall dates
 // (booking.date 'YYYY-MM-DD' + startMin/endMin), matching the rest of the app.
@@ -142,6 +143,7 @@ async function markPaidAndActivate(id, opts = {}) {
                     amount: collected, status: 'paid', idempotencyKey,
                     meta: { via: 'mark-paid-and-activate' },
                 });
+            await (0, payment_service_1.syncAttemptVerified)(b, ref || undefined).catch(() => { });
             await (0, notification_service_1.notify)(String(b.userId), 'payment', 'Payment confirmed', `Payment for booking ${b.code} is confirmed. Your slot is booked!`, String(b._id)).catch(() => { });
         }
         if (activatedNow)

@@ -3,6 +3,7 @@ import {Booking,BookingHold,Payment} from '../models';
 import {withLock} from './availability.service';
 import {overlaps,toHHMM} from '../utils/time';
 import {notify} from './notification.service';
+import {syncAttemptVerified} from './payment.service';
 
 // Admin counter operations (Admin Blueprint): mark-paid-and-activate,
 // activate, extend. All money is rupees, dates are Asia/Kolkata wall dates
@@ -123,6 +124,7 @@ export async function markPaidAndActivate(id:string,opts:{method?:string;amount?
         amount:collected,status:'paid',idempotencyKey,
         meta:{via:'mark-paid-and-activate'},
       });
+      await syncAttemptVerified(b,ref||undefined).catch(()=>{});
       await notify(String(b.userId),'payment','Payment confirmed',`Payment for booking ${b.code} is confirmed. Your slot is booked!`,String(b._id)).catch(()=>{});
     }
     if(activatedNow)

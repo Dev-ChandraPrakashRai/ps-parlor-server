@@ -18,6 +18,7 @@ const notification_service_1 = require("../services/notification.service");
 const walkin_service_1 = require("../services/walkin.service");
 const admin_booking_service_1 = require("../services/admin-booking.service");
 const push_service_1 = require("../services/push.service");
+const payment_service_1 = require("../services/payment.service");
 const time_1 = require("../utils/time");
 const adminAuth_1 = require("../middleware/adminAuth");
 // ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
@@ -198,6 +199,7 @@ exports.admin.post('/bookings/:id/mark-paid', async (req, res, next) => {
         b.version = (b.version || 1) + 1;
         await b.save();
         await models_1.Payment.create({ bookingId: b._id, userId: b.userId, provider: b.paymentMethod === 'upi' ? 'upi' : 'manual', method: b.paymentMethod === 'upi' ? 'UPI' : (req.body?.method || 'Cash'), kind: 'collection', channel: b.source === 'walkin' ? 'counter' : 'online', transactionReference: ref || undefined, occurredAt: new Date(), amount: b.total, status: 'paid' });
+        await (0, payment_service_1.syncAttemptVerified)(b, ref || undefined);
         await (0, notification_service_1.notify)(String(b.userId), 'payment', 'Payment confirmed', `Payment for booking ${b.code} is confirmed. Your slot is booked!`, String(b._id));
         ok(res, await bookingDetail(req.params.id));
     }
@@ -624,9 +626,9 @@ exports.admin.post('/wipe-data', async (req, res, next) => {
     try {
         if (req.body?.confirm !== 'FRESH START')
             return res.status(400).json({ error: 'CONFIRM_REQUIRED', message: 'Fresh start ke liye confirm bhejo' });
-        const [b, p, h, n, u] = await Promise.all([models_1.Booking.deleteMany({}), models_1.Payment.deleteMany({}), models_1.BookingHold.deleteMany({}), models_1.Notification.deleteMany({}), models_1.User.deleteMany({ role: 'customer' })]);
+        const [b, p, h, n, u, pa] = await Promise.all([models_1.Booking.deleteMany({}), models_1.Payment.deleteMany({}), models_1.BookingHold.deleteMany({}), models_1.Notification.deleteMany({}), models_1.User.deleteMany({ role: 'customer' }), models_1.PaymentAttempt.deleteMany({})]);
         await models_1.Coupon.updateMany({}, { usedCount: 0, usedBy: [] });
-        ok(res, { bookings: b.deletedCount, payments: p.deletedCount, holds: h.deletedCount, notifications: n.deletedCount, customers: u.deletedCount });
+        ok(res, { bookings: b.deletedCount, payments: p.deletedCount, paymentAttempts: pa.deletedCount, holds: h.deletedCount, notifications: n.deletedCount, customers: u.deletedCount });
     }
     catch (e) {
         next(e);
@@ -668,6 +670,24 @@ exports.admin.put('/parlor', async (req, res, next) => {
                 p[k] = b[k];
         if (b.openTime && b.closeTime && (0, time_1.toMinutes)(b.openTime) >= (0, time_1.toMinutes)(b.closeTime))
             return res.status(400).json({ error: 'INVALID_HOURS', message: 'openTime must be before closeTime' });
+        // Payment engine config (PAYMENT-ENGINE.md): validated/merged in the
+        // payment service; merchant_intent is gated on a verified merchant setup.
+        // recipientVpa/registeredName mirror into legacy upiId/upiName (and a
+        // legacy-only upiId/upiName edit mirrors back) so every reader agrees.
+        if (b.paymentConfig !== undefined) {
+            p.paymentConfig = (0, payment_service_1.mergePaymentConfig)(p.paymentConfig, b.paymentConfig);
+            if (b.paymentConfig.recipientVpa !== undefined)
+                p.upiId = p.paymentConfig.recipientVpa;
+            if (b.paymentConfig.registeredName !== undefined)
+                p.upiName = p.paymentConfig.registeredName;
+        }
+        else if (b.upiId !== undefined || b.upiName !== undefined) {
+            const cur = p.paymentConfig?.toObject ? p.paymentConfig.toObject() : (p.paymentConfig || {});
+            p.paymentConfig = { ...cur,
+                ...(b.upiId !== undefined ? { recipientVpa: b.upiId || undefined } : {}),
+                ...(b.upiName !== undefined ? { registeredName: b.upiName || undefined } : {}),
+                updatedAt: new Date() };
+        }
         await p.save();
         ok(res, p);
     }
@@ -1039,7 +1059,7 @@ exports.admin.get('/alerts', async (req, res, next) => {
         const parsed = /^\d+$/.test(sinceRaw) ? new Date(+sinceRaw) : (sinceRaw ? new Date(sinceRaw) : null);
         const from = parsed && !isNaN(parsed.getTime()) ? parsed : new Date(Date.now() - 60000);
         const today = (0, admin_booking_service_1.istTodayStr)(), nowMin = (0, admin_booking_service_1.istNowMinutes)();
-        const [newBookings, claimed, pays, cancelled, activated, completed, endingSoon, pendingUpi] = await Promise.all([
+        const [newBookings, claimed, pays, cancelled, activated, completed, endingSoon, upiPendingIds, reconAttempts, reconCount] = await Promise.all([
             popBooking(models_1.Booking.find({ createdAt: { $gt: from }, status: { $ne: 'cancelled' } }).sort({ createdAt: 1 }).limit(20)),
             popBooking(models_1.Booking.find({ paymentClaimedAt: { $gt: from }, paymentStatus: 'upi_pending' }).sort({ paymentClaimedAt: 1 }).limit(20)),
             models_1.Payment.find({ createdAt: { $gt: from }, status: 'paid', kind: 'collection' }).sort({ createdAt: 1 }).limit(20).populate({ path: 'bookingId', select: 'code' }),
@@ -1047,12 +1067,31 @@ exports.admin.get('/alerts', async (req, res, next) => {
             popBooking(models_1.Booking.find({ checkedInAt: { $gt: from } }).sort({ checkedInAt: 1 }).limit(20)),
             popBooking(models_1.Booking.find({ actualEndAt: { $gt: from }, status: 'completed' }).sort({ actualEndAt: 1 }).limit(20)),
             popBooking(models_1.Booking.find({ status: 'checked_in', date: today }).sort({ endMin: 1 }).limit(20)),
-            models_1.Booking.countDocuments({ paymentStatus: 'upi_pending', status: { $ne: 'cancelled' } }),
+            models_1.Booking.find({ paymentStatus: 'upi_pending', status: { $ne: 'cancelled' } }).select('_id'),
+            // Late claims (paid after the 10-min window): booking is expired/failed,
+            // so they surface via the attempt, not the booking claim fields.
+            models_1.PaymentAttempt.find({ status: 'reconciliation_required', claimedAt: { $gt: from } }).sort({ claimedAt: 1 }).limit(20),
+            models_1.PaymentAttempt.find({ status: 'reconciliation_required' }).select('bookingId'),
         ]);
         const ev = (b, fields) => ({ bookingCode: b.code, bookingId: String(b._id), ...fields });
+        const pendingUpi = upiPendingIds.length +
+            reconCount.filter((a) => !upiPendingIds.some((b) => String(b._id) === String(a.bookingId))).length;
+        const claimedIds = new Set(claimed.map((b) => String(b._id)));
+        const reconBookings = reconAttempts.length
+            ? await popBooking(models_1.Booking.find({ _id: { $in: reconAttempts.map((a) => a.bookingId) } })) : [];
+        const reconByBooking = new Map(reconBookings.map((b) => [String(b._id), b]));
+        const reconEvents = reconAttempts
+            .filter((a) => !claimedIds.has(String(a.bookingId)) && reconByBooking.has(String(a.bookingId)))
+            .map((a) => {
+            const b = reconByBooking.get(String(a.bookingId));
+            return ev(b, { id: `claim-${b._id}-${new Date(a.claimedAt).getTime()}`, type: 'payment_claimed',
+                at: a.claimedAt, title: 'New UPI payment claim', amount: b.total, attemptId: String(a._id),
+                reconciliation: true, text: `${b.code} · ${b.userId?.name || 'Customer'} · ₹${b.total} · reconciliation (late claim)` });
+        });
         const events = [
             ...newBookings.map((b) => ev(b, { id: `booking-${b._id}`, type: 'booking', at: b.createdAt, title: 'Nayi booking aayi', amount: b.total, text: `${b.code} · ${b.userId?.name || 'Customer'} · ${b.date} ${b.start}–${b.end} · ₹${b.total} · ${b.paymentStatus}` })),
-            ...claimed.map((b) => ev(b, { id: `claim-${b._id}-${new Date(b.paymentClaimedAt).getTime()}`, type: 'payment_claimed', at: b.paymentClaimedAt, title: 'UPI payment aaya — verify karo', amount: b.total, text: `${b.code} · ${b.userId?.name || 'Customer'} · ₹${b.total}` })),
+            ...claimed.map((b) => ev(b, { id: `claim-${b._id}-${new Date(b.paymentClaimedAt).getTime()}`, type: 'payment_claimed', at: b.paymentClaimedAt, title: 'New UPI payment claim', amount: b.total, text: `${b.code} · ${b.userId?.name || 'Customer'} · ₹${b.total}` })),
+            ...reconEvents,
             ...pays.map((p) => ({ id: `payment-${p._id}`, type: 'payment', at: p.createdAt, title: 'Payment mil gaya', bookingCode: p.bookingId?.code || null, bookingId: p.bookingId ? String(p.bookingId._id) : null, amount: p.amount, text: `₹${p.amount} · ${p.method || ''} · ${p.bookingId?.code || ''}` })),
             ...cancelled.map((b) => ev(b, { id: `cancelled-${b._id}-${new Date(b.cancel.at).getTime()}`, type: 'booking_cancelled', at: b.cancel.at, title: 'Booking cancel hui', amount: b.cancel?.refundAmount || 0, text: `${b.code} · ${b.userId?.name || 'Customer'} · ${b.date} ${b.start}–${b.end} · refund ₹${b.cancel?.refundAmount || 0}` })),
             ...activated.map((b) => ev(b, { id: `activated-${b._id}-${new Date(b.checkedInAt).getTime()}`, type: 'session_activated', at: b.checkedInAt, title: 'Session start ho gaya', text: `${b.code} · ${b.userId?.name || 'Customer'} · till ${b.end}` })),
@@ -1122,6 +1161,7 @@ exports.admin.post('/bookings/:id/reject-payment', async (req, res, next) => {
         b.paymentStatus = 'pending';
         b.version = (b.version || 1) + 1;
         await b.save();
+        await (0, payment_service_1.syncAttemptRejected)(b, req.body?.reason);
         await (0, notification_service_1.notify)(String(b.userId), 'payment', 'UPI payment not received', `We could not verify UPI payment for booking ${b.code}. Please pay at the counter or contact the parlor.`, String(b._id));
         ok(res, await bookingDetail(req.params.id));
     }
@@ -1155,3 +1195,27 @@ exports.admin.post('/bookings/:id/refunds', async (req, res, next) => {
         next(e);
     }
 });
+// ── UPI payment engine: verify / reject / reconcile ─────────────────────────
+// :id = booking id, booking code, or PaymentAttempt id. Verify is idempotent
+// (Payment ledger record created once); reconcile 'verified' revives an
+// expired booking only if the slot is still free (else 422 RECONCILE_CONFLICT
+// and the attempt stays reconciliation_required for a refund decision).
+async function paymentAction(res, next, id, fn) {
+    try {
+        const target = await (0, payment_service_1.resolveAdminPaymentTarget)(id);
+        if (!target)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        const r = await fn(target.booking, target.attempt);
+        ok(res, { booking: await bookingDetail(String(target.booking._id)),
+            attempt: r.attempt || target.attempt || null,
+            ...(r.idempotent !== undefined ? { idempotent: r.idempotent } : {}) });
+    }
+    catch (e) {
+        if (e?.status && e?.code)
+            return res.status(e.status).json({ error: e.code, message: e.message });
+        next(e);
+    }
+}
+exports.admin.post('/payments/:id/verify', async (req, res, next) => paymentAction(res, next, req.params.id, (b, a) => (0, payment_service_1.verifyPayment)(b, a)));
+exports.admin.post('/payments/:id/reject', async (req, res, next) => paymentAction(res, next, req.params.id, (b, a) => (0, payment_service_1.rejectPayment)(b, a, req.body?.reason || req.body?.note)));
+exports.admin.post('/payments/:id/reconcile', async (req, res, next) => paymentAction(res, next, req.params.id, (b, a) => (0, payment_service_1.reconcilePayment)(b, a, String(req.body?.action || ''), req.body?.note || req.body?.reason)));

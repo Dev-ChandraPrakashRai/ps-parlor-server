@@ -1,0 +1,476 @@
+import {Types} from 'mongoose';
+import {Booking,Payment,PaymentAttempt} from '../models';
+import {notify} from './notification.service';
+import {notifyAdminPush} from './push.service';
+import {overlaps} from '../utils/time';
+
+// ── NOVYX UPI payment engine ────────────────────────────────────────────────
+// The recipient VPA (chandrarai655@naviaxis) is a PERSONAL Navi UPI id, not
+// merchant-onboarded. Payer apps (Paytm/PhonePe) block UPI *intent* links to
+// personal VPAs under their risk policy, while QR scan of the same URI works.
+// So the default/supported flow is manual_qr: show a QR (generated from the
+// centralized URI below, or the admin-uploaded static merchant QR), customer
+// pays by scanning, submits the UTR, admin verifies. Intent links are only
+// exposed when a verified merchant configuration exists (merchant_intent).
+// Full rationale + merchant-onboarding steps: PAYMENT-ENGINE.md (project root).
+//
+// Money: integer paise everywhere in this service; the URI amount is derived
+// from paise with exactly 2 decimals, never from a float rupee value.
+
+export const PAYMENT_ATTEMPT_TTL_MS=10*60*1000;
+export const ACTIVE_ATTEMPT_STATUSES=['awaiting_payment','verification_pending','reconciliation_required'] as const;
+
+export const paymentErr=(status:number,code:string,message:string)=>
+  Object.assign(new Error(message),{status,code});
+
+// Centralized UPI URI builder — the ONLY place a upi://pay URI is built.
+// pa/pn/am/cu/tn only. NEVER mc/mid/tr/orgid/sign: those are merchant
+// parameters and must not be fabricated for a personal VPA (a fake merchant
+// code is exactly what payer-app risk checks reject).
+export function buildUpiUri(opts:{pa:string;pn:string;amountPaise:number;tn:string}):string{
+  const pa=String(opts.pa||'').trim();
+  const pn=String(opts.pn||'').trim();
+  const tn=String(opts.tn||'').trim();
+  const amountPaise=Math.round(+opts.amountPaise);
+  if(!pa) throw paymentErr(503,'CONFIG_MISSING','UPI ID is not set yet. Admin can set it in Admin > Settings.');
+  if(!Number.isFinite(amountPaise)||amountPaise<=0)
+    throw paymentErr(400,'INVALID_AMOUNT','amountPaise must be a positive integer');
+  const am=(amountPaise/100).toFixed(2);
+  const params:[string,string][]=[['pa',pa],['pn',pn],['am',am],['cu','INR'],['tn',tn]];
+  return 'upi://pay?'+params.map(([k,v])=>`${k}=${encodeURIComponent(v)}`).join('&');
+}
+
+export interface ResolvedPaymentConfig{
+  paymentMode:'manual_qr'|'merchant_intent';
+  recipientVpa:string|null;
+  registeredName:string|null;
+  providerName:string|null;
+  merchantIntentEnabled:boolean;
+  verifiedMerchantConfiguration:boolean;
+  intentSupported:boolean;
+  merchantQrAsset:string|null;
+  staticQr:boolean;
+  updatedAt:Date|null;
+}
+
+// Legacy fallback: recipientVpa <- upiId, registeredName <- upiName || name,
+// so existing live config keeps working with zero migration.
+export function resolvePaymentConfig(parlor:any):ResolvedPaymentConfig{
+  const cfg=parlor?.paymentConfig||{};
+  const paymentMode=cfg.paymentMode==='merchant_intent'?'merchant_intent':'manual_qr';
+  const merchantIntentEnabled=!!cfg.merchantIntentEnabled;
+  const verifiedMerchantConfiguration=!!cfg.verifiedMerchantConfiguration;
+  const merchantQrAsset=cfg.merchantQrAsset?String(cfg.merchantQrAsset):null;
+  return {
+    paymentMode,
+    recipientVpa:(cfg.recipientVpa||parlor?.upiId||null) as string|null,
+    registeredName:(cfg.registeredName||parlor?.upiName||parlor?.name||null) as string|null,
+    providerName:cfg.providerName?String(cfg.providerName):null,
+    merchantIntentEnabled,
+    verifiedMerchantConfiguration,
+    // Intent links ONLY for a verified merchant setup — all three gates.
+    intentSupported:paymentMode==='merchant_intent'&&merchantIntentEnabled&&verifiedMerchantConfiguration,
+    merchantQrAsset,
+    staticQr:!!merchantQrAsset,
+    updatedAt:cfg.updatedAt?new Date(cfg.updatedAt):null,
+  };
+}
+
+// ── admin paymentConfig validation (PUT /api/admin/parlor) ─────────────────
+const MAX_QR_ASSET_BYTES=700*1024;
+
+function sanitizeSvg(svg:string):string{
+  return svg
+    .replace(/<script[\s\S]*?<\/script\s*>/gi,'')
+    .replace(/<script[^>]*\/?>/gi,'')
+    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi,'')
+    .replace(/(href|xlink:href)\s*=\s*(["'])\s*javascript:[\s\S]*?\2/gi,'$1=$2#$2')
+    .replace(/javascript:/gi,'');
+}
+
+// Validate + normalize an uploaded static-QR data URL. Returns the stored
+// asset (SVG re-encoded sanitized) and its mime. Decoded size cap ~700KB.
+export function validateMerchantQrAsset(asset:string):{asset:string;mime:string}{
+  const m=/^data:(image\/(?:png|jpeg|svg\+xml))(;charset=[^;,]+)?(;base64)?,([\s\S]*)$/i.exec(String(asset).trim());
+  if(!m) throw paymentErr(400,'INVALID_QR_ASSET','merchantQrAsset must be a png/jpeg/svg data URL');
+  const mime=m[1].toLowerCase();
+  const isBase64=!!m[3];
+  const payload=m[4];
+  if(mime!=='image/svg+xml'&&!isBase64)
+    throw paymentErr(400,'INVALID_QR_ASSET','png/jpeg merchantQrAsset must be base64');
+  let decodedBytes:number;
+  let svgText:string|null=null;
+  if(isBase64){
+    const clean=payload.replace(/\s/g,'');
+    if(!/^[A-Za-z0-9+/]+={0,2}$/.test(clean))
+      throw paymentErr(400,'INVALID_QR_ASSET','merchantQrAsset base64 payload is invalid');
+    const padding=clean.endsWith('==')?2:clean.endsWith('=')?1:0;
+    decodedBytes=Math.floor(clean.length*3/4)-padding; // approx decoded size
+    if(mime==='image/svg+xml') svgText=Buffer.from(clean,'base64').toString('utf8');
+  }else{
+    try{ svgText=decodeURIComponent(payload); }
+    catch{ throw paymentErr(400,'INVALID_QR_ASSET','merchantQrAsset svg payload is invalid'); }
+    decodedBytes=Buffer.byteLength(svgText,'utf8');
+  }
+  if(decodedBytes>MAX_QR_ASSET_BYTES)
+    throw paymentErr(400,'QR_ASSET_TOO_LARGE','merchantQrAsset must be at most 700KB decoded');
+  if(mime==='image/svg+xml'){
+    const clean=sanitizeSvg(svgText||'');
+    if(!/<svg[\s>]/i.test(clean))
+      throw paymentErr(400,'INVALID_QR_ASSET','merchantQrAsset svg payload has no <svg> element');
+    return {asset:'data:image/svg+xml;base64,'+Buffer.from(clean,'utf8').toString('base64'),mime};
+  }
+  return {asset:`data:${mime};base64,${payload.replace(/\s/g,'')}`,mime};
+}
+
+// Merge + validate an admin paymentConfig update against the stored config.
+// Returns the full config subdoc to persist. merchant_intent is rejected
+// unless the merged config has intent enabled + verified + provider named —
+// this gate is what stops intent links being switched on for a personal VPA.
+export function mergePaymentConfig(existing:any,input:any):any{
+  if(!input||typeof input!=='object'||Array.isArray(input))
+    throw paymentErr(400,'INVALID_PAYMENT_CONFIG','paymentConfig must be an object');
+  const cur=existing?.toObject?existing.toObject():(existing||{});
+  const next:any={...cur};
+  if(input.paymentMode!==undefined){
+    if(!['manual_qr','merchant_intent'].includes(input.paymentMode))
+      throw paymentErr(400,'INVALID_PAYMENT_MODE',"paymentMode must be 'manual_qr' or 'merchant_intent'");
+    next.paymentMode=input.paymentMode;
+  }
+  for(const k of ['recipientVpa','registeredName','providerName'])
+    if(input[k]!==undefined) next[k]=input[k]==null?undefined:String(input[k]).trim()||undefined;
+  for(const k of ['merchantIntentEnabled','verifiedMerchantConfiguration'])
+    if(input[k]!==undefined) next[k]=!!input[k];
+  if(input.merchantQrAsset!==undefined){
+    if(input.merchantQrAsset==null||String(input.merchantQrAsset).trim()===''){
+      next.merchantQrAsset=undefined; next.merchantQrMime=undefined;
+    }else{
+      const v=validateMerchantQrAsset(String(input.merchantQrAsset));
+      next.merchantQrAsset=v.asset; next.merchantQrMime=v.mime;
+    }
+  }
+  next.paymentMode=next.paymentMode||'manual_qr';
+  next.merchantIntentEnabled=!!next.merchantIntentEnabled;
+  next.verifiedMerchantConfiguration=!!next.verifiedMerchantConfiguration;
+  if(next.paymentMode==='merchant_intent'&&
+     !(next.merchantIntentEnabled&&next.verifiedMerchantConfiguration&&next.providerName))
+    throw paymentErr(400,'MERCHANT_CONFIG_INCOMPLETE',
+      'merchant_intent requires merchantIntentEnabled, verifiedMerchantConfiguration and providerName — complete merchant onboarding with your provider/bank first');
+  next.updatedAt=new Date();
+  return next;
+}
+
+// ── attempt helpers ─────────────────────────────────────────────────────────
+// Authoritative amount: booking total (rupees) -> integer paise.
+export const amountPaiseOf=(b:any):number=>
+  b?.total!=null?Math.round(+b.total*100):Math.round(+b?.totalPaise||0);
+
+export function bookingSummary(b:any){
+  return {id:String(b._id),code:b.code,total:b.total,amountPaise:amountPaiseOf(b),
+    status:b.status,paymentStatus:b.paymentStatus,date:b.date,start:b.start,end:b.end};
+}
+
+export async function latestAttempt(bookingId:any){
+  return PaymentAttempt.findOne({bookingId}).sort({createdAt:-1});
+}
+export async function activeAttempt(bookingId:any){
+  return PaymentAttempt.findOne({bookingId,status:{$in:ACTIVE_ATTEMPT_STATUSES}}).sort({createdAt:-1});
+}
+
+async function createAttempt(booking:any,config:ResolvedPaymentConfig,now=new Date()){
+  return PaymentAttempt.create({
+    bookingId:booking._id,customerId:booking.userId,
+    amountPaise:amountPaiseOf(booking),
+    recipientVpaSnapshot:config.recipientVpa||undefined,
+    recipientNameSnapshot:config.registeredName||undefined,
+    paymentMode:config.paymentMode,
+    status:'awaiting_payment',
+    expiresAt:new Date(now.getTime()+PAYMENT_ATTEMPT_TTL_MS),
+  });
+}
+
+// Expire an unclaimed attempt past its window and release the slot: booking
+// pending -> expired, unpaid -> paymentStatus failed. Claimed attempts
+// (verification_pending/reconciliation_required) never expire here.
+export async function expireAttemptIfNeeded(booking:any,attempt:any,now=new Date()):Promise<boolean>{
+  if(!attempt||attempt.status!=='awaiting_payment'||attempt.claimedAt) return false;
+  if(!attempt.expiresAt||new Date(attempt.expiresAt).getTime()>now.getTime()) return false;
+  attempt.status='expired'; await attempt.save();
+  if(booking.status==='pending') booking.status='expired';
+  if(['upi_pending','pending'].includes(booking.paymentStatus)) booking.paymentStatus='failed';
+  booking.version=(booking.version||1)+1; await booking.save();
+  return true;
+}
+
+// POST /api/bookings/:id/payment-attempt core. Idempotent: an existing active
+// attempt is returned as-is (same expiry, same snapshot). Returns
+// {attempt,config,expired} — expired=true means the window lapsed unclaimed
+// and the route answers 410 ATTEMPT_EXPIRED.
+export async function getOrCreatePaymentAttempt(booking:any,parlor:any,now=new Date()){
+  const config=resolvePaymentConfig(parlor);
+  if(booking.paymentStatus==='paid')
+    return {attempt:await latestAttempt(booking._id),config,expired:false,alreadyPaid:true};
+  const active:any=await activeAttempt(booking._id);
+  if(active){
+    if(await expireAttemptIfNeeded(booking,active,now))
+      return {attempt:active,config,expired:true,alreadyPaid:false};
+    return {attempt:active,config,expired:false,alreadyPaid:false};
+  }
+  if(booking.status==='expired'||booking.status==='payment_failed')
+    return {attempt:await latestAttempt(booking._id),config,expired:true,alreadyPaid:false};
+  if(!['upi_pending','pending'].includes(booking.paymentStatus)||
+     ['cancelled','completed'].includes(booking.status))
+    throw paymentErr(400,'BOOKING_NOT_PAYABLE',
+      `Booking ${booking.code} is not awaiting UPI payment (${booking.status}/${booking.paymentStatus})`);
+  if(!config.recipientVpa)
+    throw paymentErr(503,'CONFIG_MISSING','UPI ID is not set yet. Admin can set it in Admin > Settings.');
+  const attempt=await createAttempt(booking,config,now);
+  if(booking.paymentStatus==='pending'){
+    booking.paymentStatus='upi_pending'; booking.paymentMethod='upi';
+    booking.version=(booking.version||1)+1; await booking.save();
+  }
+  return {attempt,config,expired:false,alreadyPaid:false};
+}
+
+// GET /api/bookings/:id/payment-status core: same expiry handling, no create.
+export async function paymentStatusFor(booking:any,now=new Date()){
+  let attempt:any=await activeAttempt(booking._id)||await latestAttempt(booking._id);
+  if(attempt) await expireAttemptIfNeeded(booking,attempt,now);
+  return {attempt,serverNow:now.toISOString(),
+    expiresAt:attempt?.expiresAt?new Date(attempt.expiresAt).toISOString():null};
+}
+
+// ── UTR claim (POST /api/bookings/:id/upi-paid) ─────────────────────────────
+// A claim NEVER marks the booking paid — only admin verification does.
+export function normalizeUtr(raw:any):string{
+  return String(raw||'').trim().toUpperCase().replace(/\s+/g,'');
+}
+
+export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new Date()){
+  const utr=normalizeUtr(utrRaw);
+  if(!utr) throw paymentErr(400,'UTR_REQUIRED','UTR / transaction reference is required');
+  if(!/^[A-Z0-9]{6,22}$/.test(utr))
+    throw paymentErr(400,'INVALID_UTR','UTR must be 6-22 alphanumeric characters');
+
+  // Idempotent re-claim: same UTR, same booking, claim already recorded.
+  const existing:any=await latestAttempt(booking._id);
+  if(booking.paymentReference===utr&&existing?.transactionReference===utr&&
+     ['verification_pending','reconciliation_required','verified'].includes(existing.status))
+    return {booking,attempt:existing,idempotent:true};
+
+  if(booking.paymentStatus==='paid')
+    throw paymentErr(400,'ALREADY_PAID',`Booking ${booking.code} is already paid`);
+
+  // One UTR = one booking, across both the legacy booking field and attempts.
+  const dupBooking=await Booking.findOne({paymentReference:utr,_id:{$ne:booking._id}});
+  if(dupBooking) throw paymentErr(409,'DUPLICATE_REFERENCE','This UTR is already used for another booking');
+  const dupAttempt=await PaymentAttempt.findOne({transactionReference:utr,bookingId:{$ne:booking._id}});
+  if(dupAttempt) throw paymentErr(409,'DUPLICATE_REFERENCE','This UTR is already used for another booking');
+
+  const config=resolvePaymentConfig(parlor);
+  let attempt:any=await activeAttempt(booking._id);
+  let late=false;
+  if(attempt){
+    // Claiming after the 10-min window: money may have moved but the slot
+    // hold is gone — reconciliation, not normal verification.
+    if(attempt.status==='awaiting_payment'&&attempt.expiresAt&&
+       new Date(attempt.expiresAt).getTime()<=now.getTime()) late=true;
+  }else if(existing?.status==='expired'){
+    attempt=existing; late=true; // reuse the expired attempt as the claim record
+  }else{
+    // No attempt yet (or last one rejected/refunded): create one so the claim
+    // is always tracked, even when the booking itself already expired.
+    attempt=await createAttempt(booking,config,now);
+    if(['expired','payment_failed','cancelled'].includes(booking.status)) late=true;
+  }
+  if(['expired','payment_failed','cancelled'].includes(booking.status)) late=true;
+
+  attempt.transactionReference=utr;
+  attempt.claimedAt=now;
+  attempt.status=late?'reconciliation_required':'verification_pending';
+  await attempt.save();
+
+  booking.paymentMethod='upi';
+  booking.paymentReference=utr;
+  booking.paymentClaimedAt=now;
+  if(late){
+    // Release the slot if it was still held; admin reconciliation decides
+    // whether the booking can be revived (overlap check) or refunded.
+    if(booking.status==='pending') booking.status='expired';
+    if(['upi_pending','pending'].includes(booking.paymentStatus)) booking.paymentStatus='failed';
+  }else if(booking.paymentStatus==='pending'){
+    booking.paymentStatus='upi_pending';
+  }
+  booking.version=(booking.version||1)+1;
+  await booking.save();
+
+  await notify(String(booking.userId),'payment','UPI payment marked',
+    'You marked UPI payment for booking '+booking.code+'. The parlor will verify and confirm it.',
+    String(booking._id)).catch(()=>{});
+  notifyAdminPush({title:'New UPI payment claim',
+    body:`${booking.code} · ${booking.date} ${booking.start} · ₹${booking.total}`,
+    url:'/admin/',tag:`claim-${booking._id}`});
+  return {booking,attempt,idempotent:false};
+}
+
+// ── admin verify / reject / refund / reconcile ──────────────────────────────
+// Payment ledger record, created exactly once per booking+reference.
+async function ensureCollectionRecord(booking:any,attempt:any){
+  const ref=attempt?.transactionReference||booking.paymentReference||undefined;
+  const dedupe:any={bookingId:booking._id,kind:'collection',status:'paid'};
+  if(ref) dedupe.transactionReference=ref;
+  if(await Payment.findOne(dedupe)) return;
+  await Payment.create({
+    bookingId:booking._id,userId:booking.userId,provider:'upi',method:'UPI',
+    kind:'collection',channel:booking.source==='walkin'?'counter':'online',
+    transactionReference:ref,occurredAt:new Date(),
+    amount:attempt?attempt.amountPaise/100:booking.total,status:'paid',
+    idempotencyKey:`upi-verify:${booking._id}:${ref||'noref'}`,
+    meta:{via:'payment-engine',attemptId:attempt?String(attempt._id):undefined},
+  });
+}
+
+// Overlap guard before reviving an expired booking: another confirmed /
+// checked-in / pending-paid booking on the same station+date+time wins.
+export async function findReconcileConflict(booking:any){
+  const others:any[]=await Booking.find({
+    stationId:booking.stationId,date:booking.date,_id:{$ne:booking._id},
+    $or:[{status:{$in:['confirmed','checked_in']}},
+         {status:'pending',paymentStatus:'paid'}],
+  }).sort({startMin:1});
+  return others.find((o:any)=>overlaps(booking.startMin,booking.endMin,o.startMin,o.endMin))||null;
+}
+
+export async function verifyPayment(booking:any,attempt:any,
+  opts:{createPaymentRecord?:boolean;notifyUser?:boolean;verifiedBy?:string}={}){
+  const createPaymentRecord=opts.createPaymentRecord!==false;
+  const notifyUser=opts.notifyUser!==false;
+  if(booking.status==='cancelled')
+    throw paymentErr(422,'BOOKING_CANCELLED','Cancelled booking cannot be verified — refund or reject the claim instead');
+  const alreadyVerified=booking.paymentStatus==='paid'&&
+    (!attempt||attempt.status==='verified');
+  // Reviving an expired booking (reconciliation) needs the overlap check;
+  // a conflict keeps the attempt in reconciliation_required.
+  if(booking.status==='expired'||booking.status==='payment_failed'){
+    const conflict=await findReconcileConflict(booking);
+    if(conflict){
+      if(attempt&&attempt.status!=='reconciliation_required'){
+        attempt.status='reconciliation_required'; await attempt.save();
+      }
+      throw paymentErr(422,'RECONCILE_CONFLICT',
+        `Slot ab ${conflict.code} ke paas hai — booking revive nahi ho sakti, refund karo`);
+    }
+  }
+  if(attempt&&attempt.status!=='verified'){
+    attempt.status='verified';
+    attempt.verifiedAt=new Date();
+    attempt.verifiedBy=opts.verifiedBy||'admin';
+    attempt.rejectionReason=undefined;
+    if(!attempt.transactionReference&&booking.paymentReference)
+      attempt.transactionReference=booking.paymentReference;
+    await attempt.save();
+  }
+  const wasPaid=booking.paymentStatus==='paid';
+  booking.paymentStatus='paid';
+  if(['pending','expired','payment_failed'].includes(booking.status)) booking.status='confirmed';
+  if(attempt?.transactionReference&&!booking.paymentReference)
+    booking.paymentReference=attempt.transactionReference;
+  booking.version=(booking.version||1)+1;
+  await booking.save();
+  if(createPaymentRecord) await ensureCollectionRecord(booking,attempt);
+  if(notifyUser&&!alreadyVerified&&!wasPaid)
+    await notify(String(booking.userId),'payment','Payment confirmed',
+      `Payment for booking ${booking.code} is confirmed. Your slot is booked!`,
+      String(booking._id)).catch(()=>{});
+  return {booking,attempt,idempotent:alreadyVerified};
+}
+
+export async function rejectPayment(booking:any,attempt:any,reason?:string,
+  opts:{notifyUser?:boolean}={}){
+  if(attempt&&attempt.status!=='rejected'){
+    attempt.status='rejected';
+    attempt.rejectionReason=reason||'Payment could not be verified';
+    await attempt.save();
+  }
+  // Back to unpaid-pending so the customer can pay again; an expired booking
+  // stays expired (slot already released).
+  if(booking.paymentStatus==='upi_pending') booking.paymentStatus='pending';
+  booking.version=(booking.version||1)+1;
+  await booking.save();
+  if(opts.notifyUser!==false)
+    await notify(String(booking.userId),'payment','UPI payment not received',
+      `We could not verify UPI payment for booking ${booking.code}. Please pay again or contact the parlor.`,
+      String(booking._id)).catch(()=>{});
+  return {booking,attempt};
+}
+
+export async function refundPayment(booking:any,attempt:any,note?:string){
+  if(attempt&&attempt.status!=='refunded'){
+    attempt.status='refunded';
+    if(note) attempt.rejectionReason=note;
+    await attempt.save();
+  }
+  // Booking status stays expired/cancelled; only the money state changes.
+  if(['upi_pending','pending','failed'].includes(booking.paymentStatus))
+    booking.paymentStatus='refunded';
+  booking.version=(booking.version||1)+1;
+  await booking.save();
+  const ref=attempt?.transactionReference||booking.paymentReference||undefined;
+  const dedupe:any={bookingId:booking._id,kind:'refund',status:'paid'};
+  if(ref) dedupe.transactionReference=ref;
+  if(!(await Payment.findOne(dedupe)))
+    await Payment.create({
+      bookingId:booking._id,userId:booking.userId,provider:'upi',method:'UPI',
+      kind:'refund',channel:'online',transactionReference:ref,
+      occurredAt:new Date(),amount:attempt?attempt.amountPaise/100:booking.total,
+      status:'paid',idempotencyKey:`upi-refund:${booking._id}:${ref||'noref'}`,
+      meta:{via:'payment-engine-reconcile',note:note||undefined,
+            attemptId:attempt?String(attempt._id):undefined},
+    });
+  await notify(String(booking.userId),'payment','UPI payment refunded',
+    `Your UPI payment for booking ${booking.code} has been refunded.`,
+    String(booking._id)).catch(()=>{});
+  return {booking,attempt};
+}
+
+export async function reconcilePayment(booking:any,attempt:any,action:string,note?:string){
+  if(action==='verified') return verifyPayment(booking,attempt);
+  if(action==='refunded') return refundPayment(booking,attempt,note);
+  if(action==='rejected') return rejectPayment(booking,attempt,note);
+  throw paymentErr(400,'INVALID_ACTION',"action must be 'verified', 'refunded' or 'rejected'");
+}
+
+// Admin :id may be a booking id, booking code, or attempt id.
+export async function resolveAdminPaymentTarget(id:string){
+  let attempt:any=null,booking:any=null;
+  if(Types.ObjectId.isValid(id)){
+    attempt=await PaymentAttempt.findById(id);
+    if(attempt) booking=await Booking.findById(attempt.bookingId);
+    if(!booking){ booking=await Booking.findById(id); }
+  }
+  if(!booking) booking=await Booking.findOne({code:String(id).toUpperCase()});
+  if(!booking) return null;
+  if(!attempt||String(attempt.bookingId)!==String(booking._id))
+    attempt=await activeAttempt(booking._id)||await latestAttempt(booking._id);
+  return {booking,attempt};
+}
+
+// Existing admin mark-paid / reject-payment keep the attempt in sync without
+// duplicating the Payment record or user notification those routes already do.
+export async function syncAttemptVerified(booking:any,reference?:string){
+  const attempt:any=await activeAttempt(booking._id)||await latestAttempt(booking._id);
+  if(!attempt||attempt.status==='verified') return attempt;
+  if(reference&&!attempt.transactionReference) attempt.transactionReference=reference;
+  attempt.status='verified'; attempt.verifiedAt=new Date(); attempt.verifiedBy='admin';
+  attempt.rejectionReason=undefined;
+  await attempt.save();
+  return attempt;
+}
+export async function syncAttemptRejected(booking:any,reason?:string){
+  const attempt:any=await activeAttempt(booking._id)||await latestAttempt(booking._id);
+  if(!attempt||attempt.status==='rejected') return attempt;
+  attempt.status='rejected';
+  attempt.rejectionReason=reason||'Payment could not be verified';
+  await attempt.save();
+  return attempt;
+}

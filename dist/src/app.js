@@ -15,7 +15,7 @@ const auth_1 = require("./middleware/auth");
 exports.app = (0, express_1.default)();
 exports.app.use((0, helmet_1.default)());
 exports.app.use((0, cors_1.default)({ origin: process.env.CORS_ORIGIN || '*' }));
-exports.app.use(express_1.default.json());
+exports.app.use(express_1.default.json({ limit: '2mb' }));
 exports.app.use('/api/auth', (0, express_rate_limit_1.default)({ windowMs: 900000, max: 60, validate: { ip: false } }));
 exports.app.get('/health', (_r, res) => res.json({ ok: true, service: 'ps-parlor' }));
 exports.app.use('/api/admin', admin_1.admin);
