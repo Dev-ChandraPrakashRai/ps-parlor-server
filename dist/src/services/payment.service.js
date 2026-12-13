@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.amountPaiseOf = exports.paymentErr = exports.ACTIVE_ATTEMPT_STATUSES = exports.PAYMENT_ATTEMPT_TTL_MS = void 0;
+exports.isValidUtr = exports.amountPaiseOf = exports.paymentErr = exports.ACTIVE_ATTEMPT_STATUSES = exports.PAYMENT_ATTEMPT_TTL_MS = void 0;
 exports.buildUpiUri = buildUpiUri;
 exports.resolvePaymentConfig = resolvePaymentConfig;
 exports.validateMerchantQrAsset = validateMerchantQrAsset;
@@ -50,13 +50,15 @@ exports.ACTIVE_ATTEMPT_STATUSES = ['awaiting_payment', 'verification_pending', '
 const paymentErr = (status, code, message) => Object.assign(new Error(message), { status, code });
 exports.paymentErr = paymentErr;
 // Centralized UPI URI builder — the ONLY place a upi://pay URI is built.
-// pa/pn/am/cu/tn only. NEVER mc/mid/tr/orgid/sign: those are merchant
-// parameters and must not be fabricated for a personal VPA (a fake merchant
-// code is exactly what payer-app risk checks reject).
+// pa/pn/am/cu/tn always; tr (unique booking reference) ONLY when the caller
+// passes it for a verified merchant_intent config. NEVER mc/mid/orgid/sign:
+// merchant parameters must not be fabricated for a personal VPA (manual_qr
+// callers pass no tr, so the Navi personal QR payload stays clean).
 function buildUpiUri(opts) {
     const pa = String(opts.pa || '').trim();
     const pn = String(opts.pn || '').trim();
     const tn = String(opts.tn || '').trim();
+    const tr = String(opts.tr || '').trim();
     const amountPaise = Math.round(+opts.amountPaise);
     if (!pa)
         throw (0, exports.paymentErr)(503, 'CONFIG_MISSING', 'UPI ID is not set yet. Admin can set it in Admin > Settings.');
@@ -64,6 +66,8 @@ function buildUpiUri(opts) {
         throw (0, exports.paymentErr)(400, 'INVALID_AMOUNT', 'amountPaise must be a positive integer');
     const am = (amountPaise / 100).toFixed(2);
     const params = [['pa', pa], ['pn', pn], ['am', am], ['cu', 'INR'], ['tn', tn]];
+    if (tr)
+        params.push(['tr', tr]);
     return 'upi://pay?' + params.map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
 }
 // Legacy fallback: recipientVpa <- upiId, registeredName <- upiName || name,
@@ -329,14 +333,20 @@ async function paymentStatusFor(booking, now = new Date()) {
 function normalizeUtr(raw) {
     return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
 }
+// UPI UTR is a 12-digit numeric reference. New claims that include a UTR
+// must match exactly; a legacy alphanumeric reference already stored on the
+// same booking stays idempotently re-claimable (purane claims break nahi).
+const isValidUtr = (utr) => /^\d{12}$/.test(String(utr || ''));
+exports.isValidUtr = isValidUtr;
 async function claimUpiPayment(booking, parlor, utrRaw, now = new Date()) {
     // UTR OPTIONAL hai: user sirf "Maine Payment Kar Diya" dabata hai, admin
     // bank/UPI app me paisa check karke Mark Paid karta hai. UTR diya ho to
     // format + duplicate guard lagta hai, na diya ho to claim bina reference ke.
     const utr = normalizeUtr(utrRaw);
-    if (utr && !/^[A-Z0-9]{6,22}$/.test(utr))
-        throw (0, exports.paymentErr)(400, 'INVALID_UTR', 'UTR must be 6-22 alphanumeric characters');
     const existing = await latestAttempt(booking._id);
+    const legacySameRef = !!utr && (existing?.transactionReference === utr || booking.paymentReference === utr);
+    if (utr && !(0, exports.isValidUtr)(utr) && !legacySameRef)
+        throw (0, exports.paymentErr)(400, 'INVALID_UTR', 'UTR 12-digit number hota hai — apni UPI app ki transaction history se sahi 12-digit UTR daalo, ya khaali chhod kar sirf Maine Payment Kar Diya dabao');
     // Idempotent re-claim: claim pehle se recorded hai (UTR ho ya na ho) —
     // dobara dabane se duplicate claim/notification nahi banta.
     if (booking.paymentClaimedAt && existing &&

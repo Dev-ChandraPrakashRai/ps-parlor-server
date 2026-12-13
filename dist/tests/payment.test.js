@@ -65,6 +65,11 @@ const models_1 = require("../src/models");
         const uri = (0, payment_service_1.buildUpiUri)({ pa: 'paytmqr6igwx2@ptys', pn: 'Paytm', amountPaise: 100, tn: 'PSBTEST1' });
         (0, vitest_1.expect)(uri).toBe('upi://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSBTEST1');
     });
+    (0, vitest_1.it)('tr only when caller passes it (merchant mode), encoded', () => {
+        const uri = (0, payment_service_1.buildUpiUri)({ pa: 'paytm.s4vfz7k@pty', pn: 'Chandra Prakash Rai', amountPaise: 7000, tn: 'PSB123456', tr: 'PSB123456' });
+        (0, vitest_1.expect)(uri).toBe('upi://pay?pa=paytm.s4vfz7k%40pty&pn=Chandra%20Prakash%20Rai&am=70.00&cu=INR&tn=PSB123456&tr=PSB123456');
+        (0, vitest_1.expect)((0, payment_service_1.buildUpiUri)({ pa: 'chandrarai655@naviaxis', pn: 'CHANDRA PRAKASH RAI', amountPaise: 7000, tn: 'PSB123456' })).not.toContain('tr=');
+    });
     (0, vitest_1.it)('rejects missing VPA and non-positive amount', () => {
         (0, vitest_1.expect)(() => (0, payment_service_1.buildUpiUri)({ pa: '', pn: 'A', amountPaise: 100, tn: 'X' })).toThrowError(/UPI ID is not set/);
         (0, vitest_1.expect)(() => (0, payment_service_1.buildUpiUri)({ pa: 'a@b', pn: 'A', amountPaise: 0, tn: 'X' })).toThrowError(/positive/);
@@ -163,20 +168,24 @@ const models_1 = require("../src/models");
             const r2 = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
             (0, vitest_1.expect)(String(r2.attempt._id)).toBe(String(r1.attempt._id)); // idempotent
             (0, vitest_1.expect)(await models_1.PaymentAttempt.countDocuments({ bookingId: b._id })).toBe(1);
-            // UTR validation
-            await (0, vitest_1.expect)((0, payment_service_1.claimUpiPayment)(b, parlor, '')).rejects.toMatchObject({ status: 400, code: 'UTR_REQUIRED' });
+            // UTR validation: optional, but 12-digit numeric when given
             await (0, vitest_1.expect)((0, payment_service_1.claimUpiPayment)(b, parlor, 'ab-12')).rejects.toMatchObject({ status: 400, code: 'INVALID_UTR' });
-            (0, vitest_1.expect)((0, payment_service_1.normalizeUtr)('  abc123xyz ')).toBe('ABC123XYZ');
-            const claim = await (0, payment_service_1.claimUpiPayment)(b, parlor, '  utr123456789 ');
+            await (0, vitest_1.expect)((0, payment_service_1.claimUpiPayment)(b, parlor, '12345678901')).rejects.toMatchObject({ status: 400, code: 'INVALID_UTR' });
+            await (0, vitest_1.expect)((0, payment_service_1.claimUpiPayment)(b, parlor, 'UTR123456789')).rejects.toMatchObject({ status: 400, code: 'INVALID_UTR' });
+            (0, vitest_1.expect)((0, payment_service_1.isValidUtr)('402912345678')).toBe(true);
+            (0, vitest_1.expect)((0, payment_service_1.isValidUtr)('40291234567')).toBe(false);
+            (0, vitest_1.expect)((0, payment_service_1.normalizeUtr)('  4029 1234 5678 ')).toBe('402912345678');
+            const claim = await (0, payment_service_1.claimUpiPayment)(b, parlor, ' 4029 1234 5678 ');
             (0, vitest_1.expect)(claim.attempt.status).toBe('verification_pending');
-            (0, vitest_1.expect)(claim.attempt.transactionReference).toBe('UTR123456789');
-            (0, vitest_1.expect)(b.paymentStatus).toBe('upi_pending'); // claim never marks paid
-            (0, vitest_1.expect)(b.paymentReference).toBe('UTR123456789');
-            const again = await (0, payment_service_1.claimUpiPayment)(b, parlor, 'UTR123456789');
+            (0, vitest_1.expect)(claim.attempt.transactionReference).toBe('402912345678');
+            (0, vitest_1.expect)(claim.attempt.claimedAt).toBeTruthy();
+            (0, vitest_1.expect)(b.paymentStatus).toBe('upi_pending'); // Pending Verification, never auto-paid
+            (0, vitest_1.expect)(b.paymentReference).toBe('402912345678');
+            const again = await (0, payment_service_1.claimUpiPayment)(b, parlor, '402912345678');
             (0, vitest_1.expect)(again.idempotent).toBe(true);
             // same UTR on another booking -> 409
             const b2 = await mkBooking();
-            await (0, vitest_1.expect)((0, payment_service_1.claimUpiPayment)(b2, parlor, 'UTR123456789'))
+            await (0, vitest_1.expect)((0, payment_service_1.claimUpiPayment)(b2, parlor, '402912345678'))
                 .rejects.toMatchObject({ status: 409, code: 'DUPLICATE_REFERENCE' });
             // verify: paid + confirmed + exactly one ledger record, idempotent
             const v1 = await (0, payment_service_1.verifyPayment)(b, claim.attempt);
@@ -189,13 +198,34 @@ const models_1 = require("../src/models");
             // reject path: booking back to pending, attempt rejected with reason
             const b3 = await mkBooking();
             const a3 = (await (0, payment_service_1.getOrCreatePaymentAttempt)(b3, parlor)).attempt;
-            const c3 = await (0, payment_service_1.claimUpiPayment)(b3, parlor, 'UTR987654321');
+            const c3 = await (0, payment_service_1.claimUpiPayment)(b3, parlor, '402987654321');
             await (0, payment_service_1.rejectPayment)(b3, c3.attempt, 'UTR not found in bank');
             (0, vitest_1.expect)(b3.paymentStatus).toBe('pending');
             (0, vitest_1.expect)(c3.attempt.status).toBe('rejected');
             (0, vitest_1.expect)(c3.attempt.rejectionReason).toBe('UTR not found in bank');
             (0, vitest_1.expect)(String(a3._id)).toBe(String(c3.attempt._id));
         }
+    }, 60000);
+    (0, vitest_1.it)('no-UTR claim Pending Verification + duplicate tap idempotent; legacy ref re-claim ok', async () => {
+        const b = await mkBooking();
+        await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
+        const c = await (0, payment_service_1.claimUpiPayment)(b, parlor, '');
+        (0, vitest_1.expect)(c.attempt.status).toBe('verification_pending');
+        (0, vitest_1.expect)(b.paymentStatus).toBe('upi_pending');
+        const again = await (0, payment_service_1.claimUpiPayment)(b, parlor, '');
+        (0, vitest_1.expect)(again.idempotent).toBe(true);
+        (0, vitest_1.expect)(await models_1.PaymentAttempt.countDocuments({ bookingId: b._id })).toBe(1);
+        // legacy alphanumeric ref already stored: same ref re-claim idempotent, new legacy rejected
+        const b2 = await mkBooking();
+        const a2 = (await (0, payment_service_1.getOrCreatePaymentAttempt)(b2, parlor)).attempt;
+        a2.transactionReference = 'OLDREF123';
+        a2.status = 'verification_pending';
+        await a2.save();
+        b2.paymentReference = 'OLDREF123';
+        b2.paymentClaimedAt = new Date();
+        await b2.save();
+        const legacy = await (0, payment_service_1.claimUpiPayment)(b2, parlor, 'OLDREF123');
+        (0, vitest_1.expect)(legacy.idempotent).toBe(true);
     }, 60000);
     (0, vitest_1.it)('expiry releases slot; late claim -> reconciliation; conflict 422; refund once', async () => {
         {
@@ -210,7 +240,7 @@ const models_1 = require("../src/models");
             (0, vitest_1.expect)(b.status).toBe('expired');
             (0, vitest_1.expect)(b.paymentStatus).toBe('failed');
             // late UTR claim -> reconciliation_required, booking stays expired
-            const claim = await (0, payment_service_1.claimUpiPayment)(b, parlor, 'LATEUTR12345', later);
+            const claim = await (0, payment_service_1.claimUpiPayment)(b, parlor, '402900001111', later);
             (0, vitest_1.expect)(claim.attempt.status).toBe('reconciliation_required');
             (0, vitest_1.expect)(String(claim.attempt._id)).toBe(String(r.attempt._id));
             (0, vitest_1.expect)(b.status).toBe('expired');
@@ -229,7 +259,7 @@ const models_1 = require("../src/models");
             // reconciliation verified succeeds when slot is free
             const b2 = await mkBooking();
             await (0, payment_service_1.getOrCreatePaymentAttempt)(b2, parlor, t0);
-            const c2 = await (0, payment_service_1.claimUpiPayment)(b2, parlor, 'LATEUTR99999', later);
+            const c2 = await (0, payment_service_1.claimUpiPayment)(b2, parlor, '402900002222', later);
             (0, vitest_1.expect)(c2.attempt.status).toBe('reconciliation_required');
             await (0, payment_service_1.reconcilePayment)(b2, c2.attempt, 'verified');
             (0, vitest_1.expect)(b2.status).toBe('confirmed');

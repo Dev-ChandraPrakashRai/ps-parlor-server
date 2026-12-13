@@ -400,7 +400,7 @@ exports.api.post('/payments/webhook', async (req, res) => { const sig = req.head
     return res.status(400).json({ error: 'WEBHOOK_INVALID' }); res.json({ received: true }); });
 // ── UPI payment engine (manual QR + UTR claim; see PAYMENT-ENGINE.md) ──────
 // Personal recipient VPA => intent links unsupported (payer-app risk policy);
-// intentUri is only returned for a verified merchant configuration.
+// intentUri har mode me (app shortcuts); tr sirf verified merchant par.
 exports.api.get('/payments/upi-details', async (_req, res, next) => {
     try {
         const p = await models_1.Parlor.findOne();
@@ -431,10 +431,12 @@ exports.api.post('/bookings/:id/payment-attempt', auth_1.requireAuth, async (req
         const amountPaise = attempt?.amountPaise ?? (0, payment_service_1.amountPaiseOf)(b);
         const qrUri = (attempt?.recipientVpaSnapshot || config.recipientVpa) ? (0, payment_service_1.buildUpiUri)({ pa: attempt?.recipientVpaSnapshot || config.recipientVpa,
             pn: attempt?.recipientNameSnapshot || config.registeredName || parlor?.name || 'NOVYX',
-            amountPaise, tn: b.code }) : null;
+            amountPaise, tn: b.code,
+            // tr sirf verified merchant mode me; personal Navi manual QR par nahi.
+            ...(config.intentSupported ? { tr: b.code } : {}) }) : null;
         ok(res, { attempt, booking: (0, payment_service_1.bookingSummary)(b),
             payment: { ...config, amount: amountPaise / 100, amountPaise, qrUri,
-                intentUri: config.intentSupported ? qrUri : null,
+                intentUri: qrUri, // owner flow: app shortcuts har mode me; manual personal par tr nahi, QR safest
                 staticQr: config.staticQr, merchantQrAsset: config.merchantQrAsset },
             serverNow: new Date().toISOString() });
     }
@@ -457,7 +459,7 @@ exports.api.get('/bookings/:id/payment-status', auth_1.requireAuth, async (req, 
         next(e);
     }
 });
-// UTR claim: required + format-checked + duplicate-proof; never marks paid.
+// Manual claim: UTR optional (12-digit if given), duplicate-proof, Pending Verification; never marks paid.
 exports.api.post('/bookings/:id/upi-paid', auth_1.requireAuth, async (req, res, next) => {
     try {
         const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });

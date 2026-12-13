@@ -78,7 +78,7 @@ api.post('/payments/verify',requireAuth,async(req:Authed,res,next)=>{try{ const 
 api.post('/payments/webhook',async(req,res)=>{ const sig=req.headers['x-razorpay-signature'] as string; const exp=crypto.createHmac('sha256',env.razorpayWebhook).update(JSON.stringify(req.body)).digest('hex'); if(env.razorpayWebhook&&sig!==exp) return res.status(400).json({error:'WEBHOOK_INVALID'}); res.json({received:true}); });
 // ── UPI payment engine (manual QR + UTR claim; see PAYMENT-ENGINE.md) ──────
 // Personal recipient VPA => intent links unsupported (payer-app risk policy);
-// intentUri is only returned for a verified merchant configuration.
+// intentUri har mode me (app shortcuts); tr sirf verified merchant par.
 api.get('/payments/upi-details',async(_req,res,next)=>{try{
   const p:any=await Parlor.findOne(); const cfg=resolvePaymentConfig(p);
   if(!cfg.recipientVpa) return res.status(503).json({error:'CONFIG_MISSING',message:'UPI ID is not set yet. Admin can set it in Admin > Settings.'});
@@ -99,10 +99,12 @@ api.post('/bookings/:id/payment-attempt',requireAuth,async(req:Authed,res,next)=
   const amountPaise=attempt?.amountPaise??amountPaiseOf(b);
   const qrUri=(attempt?.recipientVpaSnapshot||config.recipientVpa)?buildUpiUri({pa:attempt?.recipientVpaSnapshot||config.recipientVpa,
     pn:attempt?.recipientNameSnapshot||config.registeredName||parlor?.name||'NOVYX',
-    amountPaise,tn:b.code}):null;
+    amountPaise,tn:b.code,
+    // tr sirf verified merchant mode me; personal Navi manual QR par nahi.
+    ...(config.intentSupported?{tr:b.code}:{})}):null;
   ok(res,{attempt,booking:bookingSummary(b),
     payment:{...config,amount:amountPaise/100,amountPaise,qrUri,
-      intentUri:config.intentSupported?qrUri:null,
+      intentUri:qrUri, // owner flow: app shortcuts har mode me; manual personal par tr nahi, QR safest
       staticQr:config.staticQr,merchantQrAsset:config.merchantQrAsset},
     serverNow:new Date().toISOString()});
 }catch(e){next(e)}});
@@ -115,7 +117,7 @@ api.get('/bookings/:id/payment-status',requireAuth,async(req:Authed,res,next)=>{
   ok(res,{bookingStatus:b.status,paymentStatus:b.paymentStatus,attempt,serverNow,expiresAt,...detected,
     booking:{id:String(b._id),code:b.code,total:b.total,status:b.status,paymentStatus:b.paymentStatus}});
 }catch(e){next(e)}});
-// UTR claim: required + format-checked + duplicate-proof; never marks paid.
+// Manual claim: UTR optional (12-digit if given), duplicate-proof, Pending Verification; never marks paid.
 api.post('/bookings/:id/upi-paid',requireAuth,async(req:Authed,res,next)=>{try{
   const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id});
   if(!b) return res.status(404).json({error:'NOT_FOUND'});

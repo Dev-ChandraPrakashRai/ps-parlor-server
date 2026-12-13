@@ -4,7 +4,7 @@ import {MongoMemoryServer} from 'mongodb-memory-server';
 import {
   buildUpiUri,resolvePaymentConfig,mergePaymentConfig,validateMerchantQrAsset,
   getOrCreatePaymentAttempt,claimUpiPayment,verifyPayment,rejectPayment,
-  reconcilePayment,normalizeUtr,
+  reconcilePayment,normalizeUtr,isValidUtr,
 } from '../src/services/payment.service';
 import {Booking,Payment,PaymentAttempt} from '../src/models';
 
@@ -33,6 +33,11 @@ describe('buildUpiUri',()=>{
     // (no mc/tr/mid in the authorized payload — none may be added).
     const uri=buildUpiUri({pa:'paytmqr6igwx2@ptys',pn:'Paytm',amountPaise:100,tn:'PSBTEST1'});
     expect(uri).toBe('upi://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSBTEST1');
+  });
+  it('tr only when caller passes it (merchant mode), encoded',()=>{
+    const uri=buildUpiUri({pa:'paytm.s4vfz7k@pty',pn:'Chandra Prakash Rai',amountPaise:7000,tn:'PSB123456',tr:'PSB123456'});
+    expect(uri).toBe('upi://pay?pa=paytm.s4vfz7k%40pty&pn=Chandra%20Prakash%20Rai&am=70.00&cu=INR&tn=PSB123456&tr=PSB123456');
+    expect(buildUpiUri({pa:'chandrarai655@naviaxis',pn:'CHANDRA PRAKASH RAI',amountPaise:7000,tn:'PSB123456'})).not.toContain('tr=');
   });
   it('rejects missing VPA and non-positive amount',()=>{
     expect(()=>buildUpiUri({pa:'',pn:'A',amountPaise:100,tn:'X'})).toThrowError(/UPI ID is not set/);
@@ -133,22 +138,26 @@ describe('payment attempt flow (in-memory Mongo)',()=>{
       expect(String(r2.attempt._id)).toBe(String(r1.attempt._id)); // idempotent
       expect(await PaymentAttempt.countDocuments({bookingId:b._id})).toBe(1);
 
-      // UTR validation
-      await expect(claimUpiPayment(b,parlor,'')).rejects.toMatchObject({status:400,code:'UTR_REQUIRED'});
+      // UTR validation: optional, but 12-digit numeric when given
       await expect(claimUpiPayment(b,parlor,'ab-12')).rejects.toMatchObject({status:400,code:'INVALID_UTR'});
-      expect(normalizeUtr('  abc123xyz ')).toBe('ABC123XYZ');
+      await expect(claimUpiPayment(b,parlor,'12345678901')).rejects.toMatchObject({status:400,code:'INVALID_UTR'});
+      await expect(claimUpiPayment(b,parlor,'UTR123456789')).rejects.toMatchObject({status:400,code:'INVALID_UTR'});
+      expect(isValidUtr('402912345678')).toBe(true);
+      expect(isValidUtr('40291234567')).toBe(false);
+      expect(normalizeUtr('  4029 1234 5678 ')).toBe('402912345678');
 
-      const claim=await claimUpiPayment(b,parlor,'  utr123456789 ');
+      const claim=await claimUpiPayment(b,parlor,' 4029 1234 5678 ');
       expect(claim.attempt.status).toBe('verification_pending');
-      expect(claim.attempt.transactionReference).toBe('UTR123456789');
-      expect(b.paymentStatus).toBe('upi_pending'); // claim never marks paid
-      expect(b.paymentReference).toBe('UTR123456789');
-      const again=await claimUpiPayment(b,parlor,'UTR123456789');
+      expect(claim.attempt.transactionReference).toBe('402912345678');
+      expect(claim.attempt.claimedAt).toBeTruthy();
+      expect(b.paymentStatus).toBe('upi_pending'); // Pending Verification, never auto-paid
+      expect(b.paymentReference).toBe('402912345678');
+      const again=await claimUpiPayment(b,parlor,'402912345678');
       expect(again.idempotent).toBe(true);
 
       // same UTR on another booking -> 409
       const b2:any=await mkBooking();
-      await expect(claimUpiPayment(b2,parlor,'UTR123456789'))
+      await expect(claimUpiPayment(b2,parlor,'402912345678'))
         .rejects.toMatchObject({status:409,code:'DUPLICATE_REFERENCE'});
 
       // verify: paid + confirmed + exactly one ledger record, idempotent
@@ -161,13 +170,31 @@ describe('payment attempt flow (in-memory Mongo)',()=>{
       // reject path: booking back to pending, attempt rejected with reason
       const b3:any=await mkBooking();
       const a3=(await getOrCreatePaymentAttempt(b3,parlor)).attempt;
-      const c3=await claimUpiPayment(b3,parlor,'UTR987654321');
+      const c3=await claimUpiPayment(b3,parlor,'402987654321');
       await rejectPayment(b3,c3.attempt,'UTR not found in bank');
       expect(b3.paymentStatus).toBe('pending');
       expect(c3.attempt.status).toBe('rejected');
       expect(c3.attempt.rejectionReason).toBe('UTR not found in bank');
       expect(String(a3._id)).toBe(String(c3.attempt._id));
     }
+  },60000);
+
+  it('no-UTR claim Pending Verification + duplicate tap idempotent; legacy ref re-claim ok',async()=>{
+    const b:any=await mkBooking();
+    await getOrCreatePaymentAttempt(b,parlor);
+    const c=await claimUpiPayment(b,parlor,'');
+    expect(c.attempt.status).toBe('verification_pending');
+    expect(b.paymentStatus).toBe('upi_pending');
+    const again=await claimUpiPayment(b,parlor,'');
+    expect(again.idempotent).toBe(true);
+    expect(await PaymentAttempt.countDocuments({bookingId:b._id})).toBe(1);
+    // legacy alphanumeric ref already stored: same ref re-claim idempotent, new legacy rejected
+    const b2:any=await mkBooking();
+    const a2=(await getOrCreatePaymentAttempt(b2,parlor)).attempt;
+    a2.transactionReference='OLDREF123'; a2.status='verification_pending'; await a2.save();
+    b2.paymentReference='OLDREF123'; b2.paymentClaimedAt=new Date(); await b2.save();
+    const legacy=await claimUpiPayment(b2,parlor,'OLDREF123');
+    expect(legacy.idempotent).toBe(true);
   },60000);
 
   it('expiry releases slot; late claim -> reconciliation; conflict 422; refund once',async()=>{
@@ -183,7 +210,7 @@ describe('payment attempt flow (in-memory Mongo)',()=>{
       expect(b.status).toBe('expired'); expect(b.paymentStatus).toBe('failed');
 
       // late UTR claim -> reconciliation_required, booking stays expired
-      const claim=await claimUpiPayment(b,parlor,'LATEUTR12345',later);
+      const claim=await claimUpiPayment(b,parlor,'402900001111',later);
       expect(claim.attempt.status).toBe('reconciliation_required');
       expect(String(claim.attempt._id)).toBe(String(r.attempt._id));
       expect(b.status).toBe('expired');
@@ -204,7 +231,7 @@ describe('payment attempt flow (in-memory Mongo)',()=>{
       // reconciliation verified succeeds when slot is free
       const b2:any=await mkBooking();
       await getOrCreatePaymentAttempt(b2,parlor,t0);
-      const c2=await claimUpiPayment(b2,parlor,'LATEUTR99999',later);
+      const c2=await claimUpiPayment(b2,parlor,'402900002222',later);
       expect(c2.attempt.status).toBe('reconciliation_required');
       await reconcilePayment(b2,c2.attempt,'verified');
       expect(b2.status).toBe('confirmed'); expect(b2.paymentStatus).toBe('paid');
