@@ -107,3 +107,136 @@ const walkin_service_1 = require("../src/services/walkin.service");
         (0, vitest_1.expect)((0, walkin_service_1.isValidWalkinCode)(null, 'ABCD2345EF')).toBe(false);
     });
 });
+// Admin counter ops: mark-paid-and-activate idempotency, activate due flag,
+// extend conflict + extra-due collection. Real service code on in-memory Mongo.
+const mongoose_2 = require("mongoose");
+const models_2 = require("../src/models");
+const admin_booking_service_1 = require("../src/services/admin-booking.service");
+const push_service_1 = require("../src/services/push.service");
+(0, vitest_1.describe)('admin mark-paid/activate/extend', () => {
+    const oid = () => new mongoose_2.Types.ObjectId();
+    let stationId, userId, parlorId, seq = 0;
+    async function mkBooking(over = {}) {
+        seq++;
+        return models_1.Booking.create({ code: `PSBTESTX${seq}`, userId, parlorId, stationId, date: (0, admin_booking_service_1.istTodayStr)(),
+            start: '10:00', end: '12:00', startMin: 600, endMin: 720, durationHours: 2, playerCount: 2,
+            pricePerHourPerPersonPaise: 12000, total: 480, totalPaise: 48000,
+            paymentStatus: 'upi_pending', status: 'confirmed', qrToken: `tok-${seq}-${Date.now()}`, ...over });
+    }
+    (0, vitest_1.it)('mark-paid-and-activate: collects once, activates, idempotent retry', async () => {
+        const mongod = await mongodb_memory_server_1.MongoMemoryServer.create();
+        await mongoose_1.default.connect(mongod.getUri());
+        try {
+            stationId = oid();
+            userId = oid();
+            parlorId = oid();
+            const b = await mkBooking();
+            const r1 = await (0, admin_booking_service_1.markPaidAndActivate)(String(b._id), { method: 'UPI' });
+            (0, vitest_1.expect)(r1.activated).toBe(true);
+            (0, vitest_1.expect)(r1.alreadyActive).toBe(false);
+            (0, vitest_1.expect)(r1.collected).toBe(480);
+            (0, vitest_1.expect)(r1.booking.paymentStatus).toBe('paid');
+            (0, vitest_1.expect)(r1.booking.status).toBe('checked_in');
+            (0, vitest_1.expect)(r1.booking.checkedInAt).toBeTruthy();
+            (0, vitest_1.expect)(await models_2.Payment.countDocuments({ bookingId: b._id, status: 'paid', kind: 'collection' })).toBe(1);
+            const r2 = await (0, admin_booking_service_1.markPaidAndActivate)(b.code, {}); // by code, retry
+            (0, vitest_1.expect)(r2.alreadyActive).toBe(true);
+            (0, vitest_1.expect)(r2.collected).toBe(0);
+            (0, vitest_1.expect)(await models_2.Payment.countDocuments({ bookingId: b._id, status: 'paid', kind: 'collection' })).toBe(1);
+            // cancelled + not-today are 422 with codes
+            const c = await mkBooking({ status: 'cancelled', paymentStatus: 'paid' });
+            await (0, vitest_1.expect)((0, admin_booking_service_1.markPaidAndActivate)(String(c._id))).rejects.toMatchObject({ status: 422, code: 'BOOKING_CANCELLED' });
+            const f = await mkBooking({ date: '2099-01-01', paymentStatus: 'paid' });
+            await (0, vitest_1.expect)((0, admin_booking_service_1.markPaidAndActivate)(String(f._id))).rejects.toMatchObject({ status: 422, code: 'NOT_TODAY' });
+            // activate alone: pay_at_parlor allowed but due flagged; upi_pending blocked
+            const pap = await mkBooking({ paymentStatus: 'pay_at_parlor' });
+            const ra = await (0, admin_booking_service_1.activateBooking)(String(pap._id));
+            (0, vitest_1.expect)(ra.activated).toBe(true);
+            (0, vitest_1.expect)(ra.paymentDue).toBe(true);
+            (0, vitest_1.expect)(ra.amountDue).toBe(480);
+            const ra2 = await (0, admin_booking_service_1.activateBooking)(String(pap._id));
+            (0, vitest_1.expect)(ra2.alreadyActive).toBe(true);
+            (0, vitest_1.expect)(ra2.paymentDue).toBe(true);
+            const upi = await mkBooking();
+            await (0, vitest_1.expect)((0, admin_booking_service_1.activateBooking)(String(upi._id))).rejects.toMatchObject({ status: 422, code: 'PAYMENT_PENDING' });
+        }
+        finally {
+            await mongoose_1.default.disconnect();
+            await mongod.stop();
+        }
+    }, 60000);
+    (0, vitest_1.it)('extend: conflict 409 with next booking; success charges snapshot rate, extra due collected once', async () => {
+        const mongod = await mongodb_memory_server_1.MongoMemoryServer.create();
+        await mongoose_1.default.connect(mongod.getUri());
+        try {
+            stationId = oid();
+            userId = oid();
+            parlorId = oid();
+            const b = await mkBooking({ status: 'checked_in', paymentStatus: 'paid', checkedInAt: new Date() });
+            const next = await mkBooking({ start: '12:00', end: '13:00', startMin: 720, endMin: 780, durationHours: 1, paymentStatus: 'paid' });
+            await (0, vitest_1.expect)((0, admin_booking_service_1.extendBooking)(String(b._id), 1)).rejects.toMatchObject({ status: 409, code: 'EXTEND_CONFLICT', nextBookingId: String(next._id) });
+            await (0, vitest_1.expect)((0, admin_booking_service_1.extendBooking)(String(b._id), 3)).rejects.toMatchObject({ status: 400, code: 'INVALID_EXTRA_HOURS' });
+            // move next booking away -> extend succeeds: 120/hr x 2 players x 1h = 240
+            next.startMin = 840;
+            next.endMin = 900;
+            next.start = '14:00';
+            next.end = '15:00';
+            await next.save();
+            const r = await (0, admin_booking_service_1.extendBooking)(String(b._id), 1);
+            (0, vitest_1.expect)(r.extraCharge).toBe(240);
+            (0, vitest_1.expect)(r.booking.endMin).toBe(780);
+            (0, vitest_1.expect)(r.booking.end).toBe('13:00');
+            (0, vitest_1.expect)(r.booking.durationHours).toBe(3);
+            (0, vitest_1.expect)(r.booking.total).toBe(720);
+            (0, vitest_1.expect)(r.booking.paymentStatus).toBe('pay_at_parlor');
+            (0, vitest_1.expect)(r.extraDue).toBe(240);
+            // collecting the extension due charges 240 only, stays active, idempotent
+            const pay1 = await (0, admin_booking_service_1.markPaidAndActivate)(String(b._id), { method: 'Cash' });
+            (0, vitest_1.expect)(pay1.alreadyActive).toBe(true);
+            (0, vitest_1.expect)(pay1.collected).toBe(240);
+            (0, vitest_1.expect)(pay1.booking.paymentStatus).toBe('paid');
+            (0, vitest_1.expect)(pay1.booking.extraDue).toBe(0);
+            const pays = await models_2.Payment.find({ bookingId: b._id, status: 'paid' });
+            (0, vitest_1.expect)(pays).toHaveLength(1);
+            (0, vitest_1.expect)(pays[0].amount).toBe(240);
+            const pay2 = await (0, admin_booking_service_1.markPaidAndActivate)(String(b._id), {});
+            (0, vitest_1.expect)(pay2.collected).toBe(0);
+            (0, vitest_1.expect)(await models_2.Payment.countDocuments({ bookingId: b._id, status: 'paid' })).toBe(1);
+            // completed cannot extend
+            const done = await mkBooking({ status: 'completed', paymentStatus: 'paid' });
+            await (0, vitest_1.expect)((0, admin_booking_service_1.extendBooking)(String(done._id), 1)).rejects.toMatchObject({ status: 422, code: 'CANNOT_EXTEND' });
+        }
+        finally {
+            await mongoose_1.default.disconnect();
+            await mongod.stop();
+        }
+    }, 60000);
+    (0, vitest_1.it)('pure helpers: snapshot/fallback rate, touching interval is not a conflict', () => {
+        (0, vitest_1.expect)((0, admin_booking_service_1.extraChargeFor)({ pricePerHourPerPersonPaise: 7000, playerCount: 3, total: 999, durationHours: 9 }, 2)).toBe(420);
+        (0, vitest_1.expect)((0, admin_booking_service_1.extraChargeFor)({ playerCount: 2, total: 480, durationHours: 2 }, 1)).toBe(240); // fallback 120/person/hr
+        const others = [{ _id: 'a', startMin: 780, endMin: 840 }, { _id: 'b', startMin: 720, endMin: 780 }];
+        (0, vitest_1.expect)((0, admin_booking_service_1.findExtendConflict)(others, 'self', 720, 780)?._id).toBe('b');
+        (0, vitest_1.expect)((0, admin_booking_service_1.findExtendConflict)(others, 'self', 720, 720)).toBeNull();
+        (0, vitest_1.expect)((0, admin_booking_service_1.findExtendConflict)([others[0]], 'self', 720, 780)).toBeNull(); // touches at 780
+    });
+    (0, vitest_1.it)('web push: VAPID keys generate once + persist; dead endpoint fails soft, no throw', async () => {
+        const mongod = await mongodb_memory_server_1.MongoMemoryServer.create();
+        await mongoose_1.default.connect(mongod.getUri());
+        try {
+            const k1 = await (0, push_service_1.getVapidPublicKey)();
+            const k2 = await (0, push_service_1.getVapidPublicKey)();
+            (0, vitest_1.expect)(k1).toBeTruthy();
+            (0, vitest_1.expect)(k2).toBe(k1);
+            await models_2.PushSubscription.create({ endpoint: 'https://127.0.0.1:9/push/x', keys: { p256dh: k1, auth: Buffer.alloc(16, 7).toString('base64url') }, deviceId: 'test' });
+            const r = await (0, push_service_1.sendAdminPush)({ title: 'Test', body: 'PSBTEST · ₹100', tag: 't1' });
+            (0, vitest_1.expect)(r.sent).toBe(0);
+            (0, vitest_1.expect)(r.failed).toBe(1);
+            (0, vitest_1.expect)(r.pruned).toBe(0); // conn refused != 404/410
+            (0, vitest_1.expect)(await models_2.PushSubscription.countDocuments({})).toBe(1);
+        }
+        finally {
+            await mongoose_1.default.disconnect();
+            await mongod.stop();
+        }
+    }, 60000);
+});

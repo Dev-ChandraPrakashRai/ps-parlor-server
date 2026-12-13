@@ -90,3 +90,104 @@ describe('walk-in QR code (counter only for walk-in)',()=>{
     expect(isValidWalkinCode(null,'ABCD2345EF')).toBe(false);
   });
 });
+
+// Admin counter ops: mark-paid-and-activate idempotency, activate due flag,
+// extend conflict + extra-due collection. Real service code on in-memory Mongo.
+import {Types} from 'mongoose';
+import {Payment,PushSubscription} from '../src/models';
+import {markPaidAndActivate,activateBooking,extendBooking,extraChargeFor,findExtendConflict,istTodayStr} from '../src/services/admin-booking.service';
+import {getVapidPublicKey,sendAdminPush} from '../src/services/push.service';
+describe('admin mark-paid/activate/extend',()=>{
+  const oid=()=>new Types.ObjectId();
+  let stationId:any,userId:any,parlorId:any,seq=0;
+  async function mkBooking(over:any={}){
+    seq++;
+    return Booking.create({code:`PSBTESTX${seq}`,userId,parlorId,stationId,date:istTodayStr(),
+      start:'10:00',end:'12:00',startMin:600,endMin:720,durationHours:2,playerCount:2,
+      pricePerHourPerPersonPaise:12000,total:480,totalPaise:48000,
+      paymentStatus:'upi_pending',status:'confirmed',qrToken:`tok-${seq}-${Date.now()}`,...over});
+  }
+  it('mark-paid-and-activate: collects once, activates, idempotent retry',async()=>{
+    const mongod=await MongoMemoryServer.create();
+    await mongoose.connect(mongod.getUri());
+    try{
+      stationId=oid(); userId=oid(); parlorId=oid();
+      const b:any=await mkBooking();
+      const r1:any=await markPaidAndActivate(String(b._id),{method:'UPI'});
+      expect(r1.activated).toBe(true); expect(r1.alreadyActive).toBe(false); expect(r1.collected).toBe(480);
+      expect(r1.booking.paymentStatus).toBe('paid'); expect(r1.booking.status).toBe('checked_in');
+      expect(r1.booking.checkedInAt).toBeTruthy();
+      expect(await Payment.countDocuments({bookingId:b._id,status:'paid',kind:'collection'})).toBe(1);
+      const r2:any=await markPaidAndActivate(b.code,{}); // by code, retry
+      expect(r2.alreadyActive).toBe(true); expect(r2.collected).toBe(0);
+      expect(await Payment.countDocuments({bookingId:b._id,status:'paid',kind:'collection'})).toBe(1);
+
+      // cancelled + not-today are 422 with codes
+      const c:any=await mkBooking({status:'cancelled',paymentStatus:'paid'});
+      await expect(markPaidAndActivate(String(c._id))).rejects.toMatchObject({status:422,code:'BOOKING_CANCELLED'});
+      const f:any=await mkBooking({date:'2099-01-01',paymentStatus:'paid'});
+      await expect(markPaidAndActivate(String(f._id))).rejects.toMatchObject({status:422,code:'NOT_TODAY'});
+
+      // activate alone: pay_at_parlor allowed but due flagged; upi_pending blocked
+      const pap:any=await mkBooking({paymentStatus:'pay_at_parlor'});
+      const ra:any=await activateBooking(String(pap._id));
+      expect(ra.activated).toBe(true); expect(ra.paymentDue).toBe(true); expect(ra.amountDue).toBe(480);
+      const ra2:any=await activateBooking(String(pap._id));
+      expect(ra2.alreadyActive).toBe(true); expect(ra2.paymentDue).toBe(true);
+      const upi:any=await mkBooking();
+      await expect(activateBooking(String(upi._id))).rejects.toMatchObject({status:422,code:'PAYMENT_PENDING'});
+    } finally { await mongoose.disconnect(); await mongod.stop(); }
+  },60000);
+
+  it('extend: conflict 409 with next booking; success charges snapshot rate, extra due collected once',async()=>{
+    const mongod=await MongoMemoryServer.create();
+    await mongoose.connect(mongod.getUri());
+    try{
+      stationId=oid(); userId=oid(); parlorId=oid();
+      const b:any=await mkBooking({status:'checked_in',paymentStatus:'paid',checkedInAt:new Date()});
+      const next:any=await mkBooking({start:'12:00',end:'13:00',startMin:720,endMin:780,durationHours:1,paymentStatus:'paid'});
+      await expect(extendBooking(String(b._id),1)).rejects.toMatchObject({status:409,code:'EXTEND_CONFLICT',nextBookingId:String(next._id)});
+      await expect(extendBooking(String(b._id),3)).rejects.toMatchObject({status:400,code:'INVALID_EXTRA_HOURS'});
+      // move next booking away -> extend succeeds: 120/hr x 2 players x 1h = 240
+      next.startMin=840; next.endMin=900; next.start='14:00'; next.end='15:00'; await next.save();
+      const r:any=await extendBooking(String(b._id),1);
+      expect(r.extraCharge).toBe(240); expect(r.booking.endMin).toBe(780); expect(r.booking.end).toBe('13:00');
+      expect(r.booking.durationHours).toBe(3); expect(r.booking.total).toBe(720);
+      expect(r.booking.paymentStatus).toBe('pay_at_parlor'); expect(r.extraDue).toBe(240);
+      // collecting the extension due charges 240 only, stays active, idempotent
+      const pay1:any=await markPaidAndActivate(String(b._id),{method:'Cash'});
+      expect(pay1.alreadyActive).toBe(true); expect(pay1.collected).toBe(240);
+      expect(pay1.booking.paymentStatus).toBe('paid'); expect(pay1.booking.extraDue).toBe(0);
+      const pays:any[]=await Payment.find({bookingId:b._id,status:'paid'});
+      expect(pays).toHaveLength(1); expect(pays[0].amount).toBe(240);
+      const pay2:any=await markPaidAndActivate(String(b._id),{});
+      expect(pay2.collected).toBe(0);
+      expect(await Payment.countDocuments({bookingId:b._id,status:'paid'})).toBe(1);
+      // completed cannot extend
+      const done:any=await mkBooking({status:'completed',paymentStatus:'paid'});
+      await expect(extendBooking(String(done._id),1)).rejects.toMatchObject({status:422,code:'CANNOT_EXTEND'});
+    } finally { await mongoose.disconnect(); await mongod.stop(); }
+  },60000);
+
+  it('pure helpers: snapshot/fallback rate, touching interval is not a conflict',()=>{
+    expect(extraChargeFor({pricePerHourPerPersonPaise:7000,playerCount:3,total:999,durationHours:9},2)).toBe(420);
+    expect(extraChargeFor({playerCount:2,total:480,durationHours:2},1)).toBe(240); // fallback 120/person/hr
+    const others=[{_id:'a',startMin:780,endMin:840},{_id:'b',startMin:720,endMin:780}];
+    expect(findExtendConflict(others,'self',720,780)?._id).toBe('b');
+    expect(findExtendConflict(others,'self',720,720)).toBeNull();
+    expect(findExtendConflict([others[0]],'self',720,780)).toBeNull(); // touches at 780
+  });
+
+  it('web push: VAPID keys generate once + persist; dead endpoint fails soft, no throw',async()=>{
+    const mongod=await MongoMemoryServer.create();
+    await mongoose.connect(mongod.getUri());
+    try{
+      const k1=await getVapidPublicKey(); const k2=await getVapidPublicKey();
+      expect(k1).toBeTruthy(); expect(k2).toBe(k1);
+      await PushSubscription.create({endpoint:'https://127.0.0.1:9/push/x',keys:{p256dh:k1!,auth:Buffer.alloc(16,7).toString('base64url')},deviceId:'test'});
+      const r=await sendAdminPush({title:'Test',body:'PSBTEST · ₹100',tag:'t1'});
+      expect(r.sent).toBe(0); expect(r.failed).toBe(1); expect(r.pruned).toBe(0); // conn refused != 404/410
+      expect(await PushSubscription.countDocuments({})).toBe(1);
+    } finally { await mongoose.disconnect(); await mongod.stop(); }
+  },60000);
+});

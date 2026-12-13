@@ -22,6 +22,7 @@ const experience_service_1 = require("../services/experience.service");
 const experiences_1 = require("../config/experiences");
 const google_user_service_1 = require("../services/google-user.service");
 const walkin_service_1 = require("../services/walkin.service");
+const push_service_1 = require("../services/push.service"); // admin PWA push, fire-and-forget, no phone/UTR in payload
 exports.api = (0, express_1.Router)();
 const ok = (res, d) => res.json({ data: d });
 const reg = zod_1.z.object({ name: zod_1.z.string().min(2), phone: zod_1.z.string().regex(/^[6-9]\d{9}$/), email: zod_1.z.string().email().optional().or(zod_1.z.literal('')), password: zod_1.z.string().min(8) });
@@ -301,6 +302,7 @@ exports.api.post('/bookings', auth_1.requireAuth, async (req, res, next) => { tr
     const { adminWalkin: _strip, ...bookingOpts } = req.body || {};
     const b = await (0, booking_service_1.createBookingFromHold)(req.user.id, req.body.holdId, bookingOpts);
     (0, notification_service_1.notify)(req.user.id, 'booking', b.status === 'confirmed' ? 'Booking confirmed' : 'Booking created — payment pending', `Station booking ${b.code} on ${b.date} ${b.start}`, String(b._id)).catch(() => { });
+    (0, push_service_1.notifyAdminPush)({ title: 'Nayi booking aayi', body: `${b.code} · ${b.date} ${b.start}–${b.end} · ₹${b.total} · ${b.paymentStatus}`, url: '/admin/', tag: `booking-${b._id}` });
     req.app.get('io')?.emit('booking:created', { id: b._id });
     ok(res, b);
 }
@@ -335,6 +337,7 @@ catch (e) {
 exports.api.post('/bookings/:id/cancel', auth_1.requireAuth, async (req, res, next) => { try {
     const b = await (0, booking_service_1.cancelBooking)(req.user.id, req.params.id, req.body.reason);
     await (0, notification_service_1.notify)(req.user.id, 'cancellation', 'Booking cancelled', `Booking ${b.code} cancelled. Refund status: ${b.cancel?.refundStatus || 'n/a'}`, String(b._id));
+    (0, push_service_1.notifyAdminPush)({ title: 'Booking cancel hui', body: `${b.code} · ${b.date} ${b.start}–${b.end} · refund ₹${b.cancel?.refundAmount || 0}`, url: '/admin/', tag: `cancelled-${b._id}` });
     req.app.get('io')?.emit('booking:cancelled', { id: b._id });
     ok(res, b);
 }
@@ -407,6 +410,7 @@ exports.api.post('/bookings/:id/upi-paid', auth_1.requireAuth, async (req, res, 
     b.version = (b.version || 1) + 1;
     await b.save();
     await (0, notification_service_1.notify)(req.user.id, 'payment', 'UPI payment marked', 'You marked UPI payment for booking ' + b.code + '. The parlor will verify and confirm it.', String(b._id));
+    (0, push_service_1.notifyAdminPush)({ title: 'UPI payment aaya — verify karo', body: `${b.code} · ${b.date} ${b.start} · ₹${b.total}`, url: '/admin/', tag: `claim-${b._id}` });
     ok(res, b);
 }
 catch (e) {

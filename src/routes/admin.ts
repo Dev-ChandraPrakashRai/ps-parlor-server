@@ -1,5 +1,5 @@
 import {Router} from 'express'; import {hashPassword} from '../utils/password'; import crypto from 'crypto'; import {Types} from 'mongoose';
-import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,Coupon,GamingExperience,Notification} from '../models';
+import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,Coupon,GamingExperience,Notification,PushSubscription} from '../models';
 import {env} from '../config/env';
 import {createHold,resolveExperience} from '../services/availability.service';
 import {createBookingFromHold,cancelBooking,reschedule,quoteBooking} from '../services/booking.service';
@@ -7,6 +7,8 @@ import {listExperiences,ratePerHourFor} from '../services/experience.service';
 import {dbSlugFor,defFor,validatePlayerCount,isValidExperienceStatus} from '../config/experiences';
 import {notify} from '../services/notification.service';
 import {ensureWalkinCode,generateWalkinCode} from '../services/walkin.service';
+import {markPaidAndActivate,activateBooking,extendBooking,istTodayStr,istNowMinutes} from '../services/admin-booking.service';
+import {getVapidPublicKey} from '../services/push.service';
 import {toMinutes,toHHMM} from '../utils/time';
 import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
 
@@ -121,6 +123,34 @@ admin.post('/bookings/:id/complete',async(req,res,next)=>{try{
   if(b.paymentStatus!=='paid'&&b.paymentStatus!=='pay_at_parlor') return res.status(422).json({error:'UNPAID_BOOKING',message:'Collect payment before completing this booking'});
   b.status='completed'; b.actualEndAt=new Date(); b.version=(b.version||1)+1; await b.save(); ok(res,await bookingDetail(req.params.id));
 }catch(e){next(e)}});
+
+// Counter one-tap ops (logic + payment-due model in admin-booking.service):
+// mark-paid-and-activate collects (upi_pending/pay_at_parlor/pending) AND
+// activates in one save, idempotent; activate alone also allows
+// pay_at_parlor but reports paymentDue; extend checks station conflicts.
+async function bookingOp(res:any,next:any,fn:()=>Promise<any>){
+  try{
+    const r=await fn();
+    const {booking,...rest}=r;
+    ok(res,{booking:await bookingDetail(String(booking._id)),...rest});
+  }catch(e:any){
+    if(e?.status&&e?.code){
+      const body:any={error:e.code,message:e.message};
+      if(e.bookingId) body.booking=await bookingDetail(e.bookingId).catch(()=>null);
+      if(e.nextBookingId) body.nextBooking=await bookingDetail(e.nextBookingId).catch(()=>null);
+      return res.status(e.status).json(body);
+    }
+    next(e);
+  }
+}
+admin.post('/bookings/:id/mark-paid-and-activate',async(req,res,next)=>
+  bookingOp(res,next,()=>markPaidAndActivate(req.params.id,{
+    method:req.body?.method,amount:req.body?.amount,
+    transactionReference:req.body?.transactionReference||req.body?.reference})));
+admin.post('/bookings/:id/activate',async(req,res,next)=>
+  bookingOp(res,next,()=>activateBooking(req.params.id)));
+admin.post('/bookings/:id/extend',async(req,res,next)=>
+  bookingOp(res,next,()=>extendBooking(req.params.id,req.body?.extraHours)));
 
 // ── walk-in booking ─────────────────────────────────────────────────────────
 // Find-or-create the customer by phone, then run the exact customer flow
@@ -502,23 +532,71 @@ admin.post('/bookings/qr-activate',async(req,res,next)=>{try{
   await notify(String(b.userId),'checkin','Slot activated',`Your slot for booking ${b.code} is now active till ${b.end}`,String(b._id));
   ok(res,{booking:await detail(),activated:true,alreadyActive:false,message:'Slot active ho gaya'});
 }catch(e){next(e)}});
-// Live alerts feed for the admin app: poll with ?since=<ISO> (lastSeen).
-// Events: new booking, UPI payment claimed (verify needed), payment collected.
+// Live alerts feed for the admin app: poll with ?since=<ISO|epoch-ms>
+// (cursor = previous changeSeq). Events: booking, payment_claimed, payment,
+// booking_cancelled, session_activated, session_completed, session_ending
+// (checked_in ending within 5 min, IST today; stable id ending-{id}-{endMin}
+// so the client dedupes repeat polls). changeSeq = max event time (ms);
+// with no events it stays at the cursor so nothing is skipped.
 admin.get('/alerts',async(req,res,next)=>{try{
-  const sinceRaw=String(req.query.since||''); const since=sinceRaw?new Date(sinceRaw):new Date(Date.now()-60000);
-  const valid=!isNaN(since.getTime()); const from=valid?since:new Date(Date.now()-60000);
-  const [newBookings,claimed,pays,pendingUpi]=await Promise.all([
+  const sinceRaw=String(req.query.since||'').trim();
+  const parsed=/^\d+$/.test(sinceRaw)?new Date(+sinceRaw):(sinceRaw?new Date(sinceRaw):null);
+  const from=parsed&&!isNaN(parsed.getTime())?parsed:new Date(Date.now()-60000);
+  const today=istTodayStr(), nowMin=istNowMinutes();
+  const [newBookings,claimed,pays,cancelled,activated,completed,endingSoon,pendingUpi]=await Promise.all([
     popBooking(Booking.find({createdAt:{$gt:from},status:{$ne:'cancelled'}}).sort({createdAt:1}).limit(20)),
     popBooking(Booking.find({paymentClaimedAt:{$gt:from},paymentStatus:'upi_pending'}).sort({paymentClaimedAt:1}).limit(20)),
     Payment.find({createdAt:{$gt:from},status:'paid',kind:'collection'}).sort({createdAt:1}).limit(20).populate({path:'bookingId',select:'code'}),
+    popBooking(Booking.find({'cancel.at':{$gt:from},status:'cancelled'}).sort({'cancel.at':1}).limit(20)),
+    popBooking(Booking.find({checkedInAt:{$gt:from}}).sort({checkedInAt:1}).limit(20)),
+    popBooking(Booking.find({actualEndAt:{$gt:from},status:'completed'}).sort({actualEndAt:1}).limit(20)),
+    popBooking(Booking.find({status:'checked_in',date:today}).sort({endMin:1}).limit(20)),
     Booking.countDocuments({paymentStatus:'upi_pending',status:{$ne:'cancelled'}}),
   ]);
+  const ev=(b:any,fields:any)=>({bookingCode:b.code,bookingId:String(b._id),...fields});
   const events=[
-    ...newBookings.map((b:any)=>({id:`booking-${b._id}`,type:'booking',at:b.createdAt,title:'Nayi booking aayi',text:`${b.code} · ${b.userId?.name||'Customer'} · ${b.date} ${b.start}–${b.end} · ₹${b.total} · ${b.paymentStatus}`})),
-    ...claimed.map((b:any)=>({id:`claim-${b._id}-${new Date(b.paymentClaimedAt).getTime()}`,type:'payment_claimed',at:b.paymentClaimedAt,title:'UPI payment aaya — verify karo',text:`${b.code} · ${b.userId?.name||'Customer'} · ₹${b.total}`})),
-    ...pays.map((p:any)=>({id:`payment-${p._id}`,type:'payment',at:p.createdAt,title:'Payment mil gaya',text:`₹${p.amount} · ${p.method||''} · ${p.bookingId?.code||''}`})),
+    ...newBookings.map((b:any)=>ev(b,{id:`booking-${b._id}`,type:'booking',at:b.createdAt,title:'Nayi booking aayi',amount:b.total,text:`${b.code} · ${b.userId?.name||'Customer'} · ${b.date} ${b.start}–${b.end} · ₹${b.total} · ${b.paymentStatus}`})),
+    ...claimed.map((b:any)=>ev(b,{id:`claim-${b._id}-${new Date(b.paymentClaimedAt).getTime()}`,type:'payment_claimed',at:b.paymentClaimedAt,title:'UPI payment aaya — verify karo',amount:b.total,text:`${b.code} · ${b.userId?.name||'Customer'} · ₹${b.total}`})),
+    ...pays.map((p:any)=>({id:`payment-${p._id}`,type:'payment',at:p.createdAt,title:'Payment mil gaya',bookingCode:p.bookingId?.code||null,bookingId:p.bookingId?String(p.bookingId._id):null,amount:p.amount,text:`₹${p.amount} · ${p.method||''} · ${p.bookingId?.code||''}`})),
+    ...cancelled.map((b:any)=>ev(b,{id:`cancelled-${b._id}-${new Date(b.cancel.at).getTime()}`,type:'booking_cancelled',at:b.cancel.at,title:'Booking cancel hui',amount:b.cancel?.refundAmount||0,text:`${b.code} · ${b.userId?.name||'Customer'} · ${b.date} ${b.start}–${b.end} · refund ₹${b.cancel?.refundAmount||0}`})),
+    ...activated.map((b:any)=>ev(b,{id:`activated-${b._id}-${new Date(b.checkedInAt).getTime()}`,type:'session_activated',at:b.checkedInAt,title:'Session start ho gaya',text:`${b.code} · ${b.userId?.name||'Customer'} · till ${b.end}`})),
+    ...completed.map((b:any)=>ev(b,{id:`completed-${b._id}-${new Date(b.actualEndAt).getTime()}`,type:'session_completed',at:b.actualEndAt,title:'Session complete ho gaya',text:`${b.code} · ${b.userId?.name||'Customer'} · ${b.start}–${b.end}`})),
+    // at = moment it entered the 5-min window (stable, never in the future,
+    // so changeSeq can never jump ahead of real events). Returned on every
+    // poll while in-window; client dedupes by id.
+    ...endingSoon.filter((b:any)=>b.endMin-nowMin>0&&b.endMin-nowMin<=5)
+      .map((b:any)=>ev(b,{id:`ending-${b._id}-${b.endMin}`,type:'session_ending',
+        at:new Date(new Date(`${b.date}T${toHHMM(b.endMin)}:00+05:30`).getTime()-5*60000),
+        title:'Session khatam hone wala hai',text:`${b.code} · ${b.userId?.name||'Customer'} · ${b.end} par khatam (${b.endMin-nowMin} min baaki)`})),
   ].sort((a,b)=>new Date(a.at).getTime()-new Date(b.at).getTime());
-  ok(res,{events,pendingUpi,serverNow:new Date().toISOString()});
+  const changeSeq=events.length?Math.max(...events.map(e=>new Date(e.at).getTime())):from.getTime();
+  ok(res,{events,pendingUpi,serverNow:new Date().toISOString(),changeSeq});
+}catch(e){next(e)}});
+
+// ── Web Push (admin PWA) ────────────────────────────────────────────────────
+// VAPID keypair auto-generates + persists in DB (push.service). Subscribe is
+// an upsert by endpoint, so re-subscribing the same device never duplicates.
+admin.get('/push/vapid-public-key',async(_req,res,next)=>{try{
+  const publicKey=await getVapidPublicKey();
+  if(!publicKey) return res.status(503).json({error:'PUSH_UNAVAILABLE',message:'Web Push abhi available nahi hai'});
+  ok(res,{publicKey,subscriptions:await PushSubscription.countDocuments({})});
+}catch(e){next(e)}});
+admin.post('/push/subscribe',async(req,res,next)=>{try{
+  const sub=req.body?.subscription||req.body||{};
+  const endpoint=String(sub.endpoint||'').trim();
+  const p256dh=String(sub.keys?.p256dh||''), auth=String(sub.keys?.auth||'');
+  if(!/^https:\/\//.test(endpoint)||!p256dh||!auth)
+    return res.status(400).json({error:'INVALID_SUBSCRIPTION',message:'subscription.endpoint (https) aur keys.p256dh/auth chahiye'});
+  const doc:any=await PushSubscription.findOneAndUpdate({endpoint},
+    {$set:{keys:{p256dh,auth},deviceId:req.body?.deviceId?String(req.body.deviceId):undefined,lastSeenAt:new Date()}},
+    {upsert:true,new:true});
+  ok(res,{subscribed:true,id:String(doc._id)});
+}catch(e){next(e)}});
+admin.delete('/push/subscribe',async(req,res,next)=>{try{
+  const endpoint=String(req.body?.endpoint||req.query.endpoint||'').trim();
+  if(!endpoint) return res.status(400).json({error:'ENDPOINT_REQUIRED',message:'endpoint bhejo'});
+  const r=await PushSubscription.deleteOne({endpoint});
+  ok(res,{unsubscribed:true,deleted:r.deletedCount});
 }catch(e){next(e)}});
 admin.post('/bookings/:id/reject-payment',async(req,res,next)=>{try{
   const b:any=await findBookingDoc(req.params.id); if(!b) return res.status(404).json({error:'NOT_FOUND'});
