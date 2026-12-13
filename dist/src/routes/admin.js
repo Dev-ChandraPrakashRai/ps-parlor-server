@@ -588,6 +588,20 @@ exports.admin.delete('/payments/:id', async (req, res, next) => {
         next(e);
     }
 });
+// Fresh start: wipe bookings/payments/customers, keep setup (stations, games,
+// cards, coupons, UPI, walk-in code, settings).
+exports.admin.post('/wipe-data', async (req, res, next) => {
+    try {
+        if (req.body?.confirm !== 'FRESH START')
+            return res.status(400).json({ error: 'CONFIRM_REQUIRED', message: 'Fresh start ke liye confirm bhejo' });
+        const [b, p, h, n, u] = await Promise.all([models_1.Booking.deleteMany({}), models_1.Payment.deleteMany({}), models_1.BookingHold.deleteMany({}), models_1.Notification.deleteMany({}), models_1.User.deleteMany({ role: 'customer' })]);
+        await models_1.Coupon.updateMany({}, { usedCount: 0, usedBy: [] });
+        ok(res, { bookings: b.deletedCount, payments: p.deletedCount, holds: h.deletedCount, notifications: n.deletedCount, customers: u.deletedCount });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 // ── parlor config (incl. operating hours) ───────────────────────────────────
 exports.admin.get('/parlor', async (_req, res, next) => { try {
     const p = await models_1.Parlor.findOne().select('+walkinCode');

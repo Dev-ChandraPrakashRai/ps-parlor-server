@@ -1,5 +1,5 @@
 import {Router} from 'express'; import {hashPassword} from '../utils/password'; import crypto from 'crypto'; import {Types} from 'mongoose';
-import {User,Parlor,ConsoleType,GamingStation,Game,Booking,Payment,Coupon,GamingExperience} from '../models';
+import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,Coupon,GamingExperience,Notification} from '../models';
 import {env} from '../config/env';
 import {createHold,resolveExperience} from '../services/availability.service';
 import {createBookingFromHold,cancelBooking,reschedule,quoteBooking} from '../services/booking.service';
@@ -272,6 +272,15 @@ admin.delete('/payments/:id',async(req,res,next)=>{try{
   const r=await Payment.deleteOne({_id:req.params.id});
   if(!r.deletedCount) return res.status(404).json({error:'NOT_FOUND'});
   ok(res,{deleted:1});
+}catch(e){next(e)}});
+
+// Fresh start: wipe bookings/payments/customers, keep setup (stations, games,
+// cards, coupons, UPI, walk-in code, settings).
+admin.post('/wipe-data',async(req,res,next)=>{try{
+  if(req.body?.confirm!=='FRESH START') return res.status(400).json({error:'CONFIRM_REQUIRED',message:'Fresh start ke liye confirm bhejo'});
+  const [b,p,h,n,u]=await Promise.all([Booking.deleteMany({}),Payment.deleteMany({}),BookingHold.deleteMany({}),Notification.deleteMany({}),User.deleteMany({role:'customer'})]);
+  await Coupon.updateMany({},{usedCount:0,usedBy:[]});
+  ok(res,{bookings:b.deletedCount,payments:p.deletedCount,holds:h.deletedCount,notifications:n.deletedCount,customers:u.deletedCount});
 }catch(e){next(e)}});
 
 // ── parlor config (incl. operating hours) ───────────────────────────────────
