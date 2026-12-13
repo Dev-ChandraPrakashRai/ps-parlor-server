@@ -19,6 +19,7 @@ const walkin_service_1 = require("../services/walkin.service");
 const admin_booking_service_1 = require("../services/admin-booking.service");
 const push_service_1 = require("../services/push.service");
 const payment_service_1 = require("../services/payment.service");
+const gateway_service_1 = require("../services/gateway.service");
 const time_1 = require("../utils/time");
 const adminAuth_1 = require("../middleware/adminAuth");
 // ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
@@ -635,12 +636,23 @@ exports.admin.post('/wipe-data', async (req, res, next) => {
     }
 });
 // ── parlor config (incl. operating hours) ───────────────────────────────────
+// Gateway secret kabhi API response me nahi: encrypted field strip karke
+// sirf masked/hasSecret view jata hai.
+function publicParlor(p) {
+    const o = p?.toObject ? p.toObject() : { ...p };
+    const pc = { ...(o.paymentConfig || {}) };
+    const gw = (0, gateway_service_1.publicGatewayConfig)(pc);
+    delete pc.gatewaySecretEnc;
+    delete pc.gatewayKeyId;
+    o.paymentConfig = { ...pc, ...gw };
+    return o;
+}
 exports.admin.get('/parlor', async (_req, res, next) => { try {
-    const p = await models_1.Parlor.findOne().select('+walkinCode');
+    const p = await models_1.Parlor.findOne().select('+walkinCode +paymentConfig.gatewaySecretEnc');
     if (!p)
         return res.status(404).json({ error: 'NOT_FOUND' });
     await (0, walkin_service_1.ensureWalkinCode)(p);
-    ok(res, p);
+    ok(res, publicParlor(p));
 }
 catch (e) {
     next(e);
@@ -661,7 +673,7 @@ exports.admin.post('/parlor/walkin-code/regenerate', async (_req, res, next) => 
 });
 exports.admin.put('/parlor', async (req, res, next) => {
     try {
-        const p = await models_1.Parlor.findOne();
+        const p = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
         if (!p)
             return res.status(404).json({ error: 'NOT_FOUND' });
         const b = req.body || {};
@@ -689,7 +701,7 @@ exports.admin.put('/parlor', async (req, res, next) => {
                 updatedAt: new Date() };
         }
         await p.save();
-        ok(res, p);
+        ok(res, publicParlor(p));
     }
     catch (e) {
         next(e);

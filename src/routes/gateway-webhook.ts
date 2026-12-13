@@ -1,0 +1,84 @@
+import express,{Router} from 'express';
+import crypto from 'crypto';
+import {Parlor,Booking,PaymentAttempt,WebhookEvent} from '../models';
+import {decryptGatewaySecret,gatewayReady,verifyRazorpaySignature,verifyPaytmChecksum} from '../services/gateway.service';
+import {verifyPayment} from '../services/payment.service';
+
+// Authorized gateway webhook (Paytm PG / Razorpay) — OPTIONAL, band default.
+// Gateway enabled + keys complete na ho to 503, kuch confirm nahi hota.
+// Signature verify + amount match + delivery dedupe ke baad hi auto-confirm;
+// duplicate delivery idempotent ack. Raw body (app.ts me JSON parser se pehle).
+export const gatewayWebhook=Router();
+
+async function loadGateway(provider:string){
+  const p:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+  const cfg=p?.paymentConfig?.toObject?p.paymentConfig.toObject():(p?.paymentConfig||{});
+  if(cfg.gatewayProvider!==provider||!gatewayReady(cfg)) return null;
+  try{ return{cfg,secret:decryptGatewaySecret(cfg.gatewaySecretEnc)}; }
+  catch{ return null; }
+}
+
+async function confirmByOrder(orderId:string,amountPaise:number,deliveryId:string,provider:string,event:string,raw:Buffer){
+  const payloadHash=crypto.createHash('sha256').update(raw).digest('hex');
+  const existing:any=await WebhookEvent.findOne({deliveryId});
+  if(existing){
+    if(existing.payloadHash!==payloadHash) return{statusCode:409,body:{error:'DELIVERY_CONFLICT'}};
+    return{statusCode:200,body:{ok:true,duplicate:true}};
+  }
+  const attempt:any=await PaymentAttempt.findOne({gatewayOrderId:orderId}).sort({createdAt:-1});
+  const ev:any=await WebhookEvent.create({provider,deliveryId,event,payloadHash,
+    gatewayOrderId:orderId,attemptId:attempt?._id,amountPaise,currency:'INR',status:'received'});
+  if(!attempt){ ev.status='ignored'; ev.reason='attempt not found'; ev.processedAt=new Date(); await ev.save();
+    return{statusCode:200,body:{ok:true,ignored:true}}; }
+  if(Math.round(attempt.amountPaise)!==Math.round(amountPaise)){
+    ev.status='rejected'; ev.reason='amount mismatch'; ev.processedAt=new Date(); await ev.save();
+    return{statusCode:422,body:{error:'AMOUNT_MISMATCH'}};
+  }
+  const booking:any=await Booking.findById(attempt.bookingId);
+  if(!booking){ ev.status='ignored'; ev.reason='booking not found'; ev.processedAt=new Date(); await ev.save();
+    return{statusCode:200,body:{ok:true,ignored:true}}; }
+  attempt.gatewayStatus='PAID'; attempt.gatewayUpdatedAt=new Date(); await attempt.save();
+  await verifyPayment(booking,attempt,{verifiedBy:`gateway:${provider}`});
+  ev.status='processed'; ev.processedAt=new Date(); await ev.save();
+  return{statusCode:200,body:{ok:true,bookingCode:booking.code}};
+}
+
+gatewayWebhook.post('/gateway/:provider',express.raw({type:'*/*',limit:'256kb'}),async(req,res)=>{
+  try{
+    const provider=String(req.params.provider||'').toLowerCase();
+    if(!['paytm','razorpay'].includes(provider)) return res.status(404).json({error:'UNKNOWN_PROVIDER'});
+    const gw=await loadGateway(provider);
+    if(!gw) return res.status(503).json({error:'GATEWAY_DISABLED',message:'Gateway band hai — QR + manual verify chal raha hai'});
+    const raw:Buffer=Buffer.isBuffer(req.body)?req.body:Buffer.from('');
+    if(provider==='razorpay'){
+      const sig=String(req.headers['x-razorpay-signature']||'');
+      if(!verifyRazorpaySignature(raw,sig,gw.secret))
+        return res.status(401).json({error:'INVALID_SIGNATURE'});
+      const body=JSON.parse(raw.toString('utf8')||'{}');
+      const entity=body?.payload?.payment?.entity||{};
+      const event=String(body?.event||'');
+      if(!['payment.captured','order.paid'].includes(event))
+        return res.json({ok:true,ignored:true,event});
+      const deliveryId=String(req.headers['x-razorpay-event-id']||entity.id||crypto.createHash('sha256').update(raw).digest('hex'));
+      const r=await confirmByOrder(String(entity.order_id||''),Number(entity.amount||0),deliveryId,provider,event,raw);
+      return res.status(r.statusCode).json(r.body);
+    }
+    // Paytm: form-encoded ya JSON params + CHECKSUMHASH (merchant key se verify)
+    const text=raw.toString('utf8');
+    let params:Record<string,string>={};
+    try{ const j=JSON.parse(text); params=Object.fromEntries(Object.entries(j).map(([k,v])=>[k,String(v)])); }
+    catch{ params=Object.fromEntries(new URLSearchParams(text)); }
+    const checksum=params.CHECKSUMHASH||'';
+    const {CHECKSUMHASH:_drop,...signed}=params;
+    if(!verifyPaytmChecksum(signed,checksum,gw.secret))
+      return res.status(401).json({error:'INVALID_SIGNATURE'});
+    if(params.STATUS!=='TXN_SUCCESS') return res.json({ok:true,ignored:true,status:params.STATUS||''});
+    const amountPaise=Math.round(parseFloat(params.TXNAMOUNT||'0')*100);
+    const deliveryId=params.TXNID||crypto.createHash('sha256').update(raw).digest('hex');
+    const r=await confirmByOrder(params.ORDERID||'',amountPaise,deliveryId,provider,'payment.captured',raw);
+    return res.status(r.statusCode).json(r.body);
+  }catch(e:any){
+    console.error('gateway webhook failed',e?.message||e);
+    return res.status(500).json({error:'WEBHOOK_PROCESSING_FAILED'});
+  }
+});

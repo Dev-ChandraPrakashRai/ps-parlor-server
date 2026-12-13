@@ -7,6 +7,7 @@ import {overlaps} from '../utils/time';
 import {PaymentProvider,PaymentProviderError} from './providers/payment-provider.interface';
 import {manualUpiAdapter} from './providers/manual-upi.adapter';
 import {YouPiAdapter} from './providers/youpi.adapter';
+import {mergeGatewayConfig} from './gateway.service';
 
 // ── NOVYX UPI payment engine ────────────────────────────────────────────────
 // The recipient VPA (chandrarai655@naviaxis) is a PERSONAL Navi UPI id, not
@@ -153,6 +154,7 @@ export function mergePaymentConfig(existing:any,input:any):any{
       next.merchantQrAsset=v.asset; next.merchantQrMime=v.mime;
     }
   }
+  mergeGatewayConfig(next,input,paymentErr); // optional gateway, band default
   next.paymentMode=next.paymentMode||'manual_qr';
   next.merchantIntentEnabled=!!next.merchantIntentEnabled;
   next.verifiedMerchantConfiguration=!!next.verifiedMerchantConfiguration;
@@ -311,25 +313,31 @@ export function normalizeUtr(raw:any):string{
 }
 
 export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new Date()){
+  // UTR OPTIONAL hai: user sirf "Maine Payment Kar Diya" dabata hai, admin
+  // bank/UPI app me paisa check karke Mark Paid karta hai. UTR diya ho to
+  // format + duplicate guard lagta hai, na diya ho to claim bina reference ke.
   const utr=normalizeUtr(utrRaw);
-  if(!utr) throw paymentErr(400,'UTR_REQUIRED','UTR / transaction reference is required');
-  if(!/^[A-Z0-9]{6,22}$/.test(utr))
+  if(utr&&!/^[A-Z0-9]{6,22}$/.test(utr))
     throw paymentErr(400,'INVALID_UTR','UTR must be 6-22 alphanumeric characters');
 
-  // Idempotent re-claim: same UTR, same booking, claim already recorded.
   const existing:any=await latestAttempt(booking._id);
-  if(booking.paymentReference===utr&&existing?.transactionReference===utr&&
-     ['verification_pending','reconciliation_required','verified'].includes(existing.status))
+  // Idempotent re-claim: claim pehle se recorded hai (UTR ho ya na ho) —
+  // dobara dabane se duplicate claim/notification nahi banta.
+  if(booking.paymentClaimedAt&&existing&&
+     ['verification_pending','reconciliation_required','verified'].includes(existing.status)&&
+     (!utr||existing.transactionReference===utr||!existing.transactionReference))
     return {booking,attempt:existing,idempotent:true};
 
   if(booking.paymentStatus==='paid')
     throw paymentErr(400,'ALREADY_PAID',`Booking ${booking.code} is already paid`);
 
-  // One UTR = one booking, across both the legacy booking field and attempts.
-  const dupBooking=await Booking.findOne({paymentReference:utr,_id:{$ne:booking._id}});
-  if(dupBooking) throw paymentErr(409,'DUPLICATE_REFERENCE','This UTR is already used for another booking');
-  const dupAttempt=await PaymentAttempt.findOne({transactionReference:utr,bookingId:{$ne:booking._id}});
-  if(dupAttempt) throw paymentErr(409,'DUPLICATE_REFERENCE','This UTR is already used for another booking');
+  if(utr){
+    // One UTR = one booking, across both the legacy booking field and attempts.
+    const dupBooking=await Booking.findOne({paymentReference:utr,_id:{$ne:booking._id}});
+    if(dupBooking) throw paymentErr(409,'DUPLICATE_REFERENCE','This UTR is already used for another booking');
+    const dupAttempt=await PaymentAttempt.findOne({transactionReference:utr,bookingId:{$ne:booking._id}});
+    if(dupAttempt) throw paymentErr(409,'DUPLICATE_REFERENCE','This UTR is already used for another booking');
+  }
 
   const config=resolvePaymentConfig(parlor);
   let attempt:any=await activeAttempt(booking._id);
@@ -350,7 +358,7 @@ export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new 
   }
   if(['expired','payment_failed','cancelled'].includes(booking.status)) late=true;
 
-  attempt.transactionReference=utr;
+  if(utr) attempt.transactionReference=utr;
   attempt.claimedAt=now;
   attempt.status=late?'reconciliation_required':'verification_pending';
   attempt.verificationStatus='verification_pending';
@@ -358,7 +366,7 @@ export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new 
   await attempt.save();
 
   booking.paymentMethod='upi';
-  booking.paymentReference=utr;
+  if(utr) booking.paymentReference=utr;
   booking.paymentClaimedAt=now;
   if(late){
     // Release the slot if it was still held; admin reconciliation decides

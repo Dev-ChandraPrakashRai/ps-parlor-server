@@ -10,6 +10,7 @@ import {ensureWalkinCode,generateWalkinCode} from '../services/walkin.service';
 import {markPaidAndActivate,activateBooking,extendBooking,istTodayStr,istNowMinutes} from '../services/admin-booking.service';
 import {getVapidPublicKey} from '../services/push.service';
 import {mergePaymentConfig,resolveAdminPaymentTarget,verifyPayment,rejectPayment,reconcilePayment,syncAttemptVerified,syncAttemptRejected} from '../services/payment.service';
+import {publicGatewayConfig} from '../services/gateway.service';
 import {toMinutes,toHHMM} from '../utils/time';
 import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
 
@@ -316,7 +317,17 @@ admin.post('/wipe-data',async(req,res,next)=>{try{
 }catch(e){next(e)}});
 
 // ── parlor config (incl. operating hours) ───────────────────────────────────
-admin.get('/parlor',async(_req,res,next)=>{try{ const p:any=await Parlor.findOne().select('+walkinCode'); if(!p) return res.status(404).json({error:'NOT_FOUND'}); await ensureWalkinCode(p); ok(res,p); }catch(e){next(e)}});
+// Gateway secret kabhi API response me nahi: encrypted field strip karke
+// sirf masked/hasSecret view jata hai.
+function publicParlor(p:any){
+  const o=p?.toObject?p.toObject():{...p};
+  const pc={...(o.paymentConfig||{})};
+  const gw=publicGatewayConfig(pc);
+  delete pc.gatewaySecretEnc; delete pc.gatewayKeyId;
+  o.paymentConfig={...pc,...gw};
+  return o;
+}
+admin.get('/parlor',async(_req,res,next)=>{try{ const p:any=await Parlor.findOne().select('+walkinCode +paymentConfig.gatewaySecretEnc'); if(!p) return res.status(404).json({error:'NOT_FOUND'}); await ensureWalkinCode(p); ok(res,publicParlor(p)); }catch(e){next(e)}});
 // Walk-in QR: regenerate invalidates the old printed QR/link immediately.
 admin.post('/parlor/walkin-code/regenerate',async(_req,res,next)=>{try{
   const p:any=await Parlor.findOne().select('+walkinCode'); if(!p) return res.status(404).json({error:'NOT_FOUND'});
@@ -324,7 +335,7 @@ admin.post('/parlor/walkin-code/regenerate',async(_req,res,next)=>{try{
   ok(res,{walkinCode:p.walkinCode,walkinLink:`${env.siteUrl.replace(/\/$/,'')}/book?walkin=${p.walkinCode}`});
 }catch(e){next(e)}});
 admin.put('/parlor',async(req,res,next)=>{try{
-  const p:any=await Parlor.findOne(); if(!p) return res.status(404).json({error:'NOT_FOUND'});
+  const p:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc'); if(!p) return res.status(404).json({error:'NOT_FOUND'});
   const b=req.body||{};
   for(const k of ['name','description','phone','address','city','lat','lng','images','facilities','rules','openTime','closeTime','payAtParlor','upiId','upiName','cancellationPolicy','cancelFreeHours','bookingHorizonDays','slotMinutes','status']) if(b[k]!==undefined) p[k]=b[k];
   if(b.openTime&&b.closeTime&&toMinutes(b.openTime)>=toMinutes(b.closeTime)) return res.status(400).json({error:'INVALID_HOURS',message:'openTime must be before closeTime'});
@@ -343,7 +354,7 @@ admin.put('/parlor',async(req,res,next)=>{try{
       ...(b.upiName!==undefined?{registeredName:b.upiName||undefined}:{}),
       updatedAt:new Date()};
   }
-  await p.save(); ok(res,p);
+  await p.save(); ok(res,publicParlor(p));
 }catch(e){next(e)}});
 
 // ── Admin Blueprint extensions: occupancy, availability, activity, reports,

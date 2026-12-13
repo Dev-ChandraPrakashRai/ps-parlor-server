@@ -19,6 +19,14 @@ const paymentConfigSchema = new mongoose_1.Schema({
     merchantIntentEnabled: { type: Boolean, default: false },
     providerName: String,
     verifiedMerchantConfiguration: { type: Boolean, default: false },
+    // Optional authorized gateway (Paytm PG / Razorpay) — band default, keys
+    // onboarding ke baad hi. Secret encrypted + select:false, frontend me kabhi nahi.
+    gatewayProvider: { type: String, enum: ['none', 'paytm', 'razorpay'], default: 'none' },
+    gatewayEnabled: { type: Boolean, default: false },
+    gatewayMode: { type: String, enum: ['test', 'live'], default: 'test' },
+    gatewayMerchantId: String,
+    gatewayKeyId: String,
+    gatewaySecretEnc: { type: String, select: false },
     updatedAt: Date,
 }, { _id: false });
 exports.Parlor = (0, mongoose_1.model)('Parlor', new mongoose_1.Schema({ name: req, description: String, images: [String], address: req, city: String, lat: { type: Number, required: true }, lng: { type: Number, required: true }, phone: String, openTime: { type: String, default: '10:00' }, closeTime: { type: String, default: '23:00' }, facilities: [String], rules: [String], cancellationPolicy: { type: String, default: 'Free cancellation up to 2 hours before start. 50% fee inside 2 hours.' }, cancelFreeHours: { type: Number, default: 2 }, payAtParlor: { type: Boolean, default: true }, walkinCode: { type: String, select: false }, upiId: String, upiName: String, paymentConfig: { type: paymentConfigSchema, default: () => ({}) }, wheelRate: { type: Number, default: 150 }, gta6Rate: { type: Number, default: 200 }, bookingHorizonDays: { type: Number, default: 30 }, slotMinutes: { type: Number, default: 60 }, status: { type: String, enum: ['active', 'inactive', 'maintenance', 'hidden'], default: 'active' }, rating: { type: Number, default: 4.8 } }, { timestamps: true }));

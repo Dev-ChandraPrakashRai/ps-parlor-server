@@ -1,0 +1,124 @@
+import crypto from 'crypto';
+import {env} from '../config/env';
+
+// ── Authorized merchant gateway (OPTIONAL, band default) ────────────────────
+// Legal tareeka hi hai: Paytm Payment Gateway / Razorpay merchant onboarding
+// ke baad mile Merchant ID + key/secret Admin Settings me dalo, tabhi enable
+// hoga. Keys na ho to merchant QR + app selector + manual verify chalta hai.
+// Secret kabhi frontend me nahi jata: DB me AES-256-GCM encrypted, admin API
+// me sirf hasSecret + masked id. Koi security bypass / fake param nahi.
+
+export type GatewayProvider='none'|'paytm'|'razorpay';
+
+const encKey=()=>crypto.createHash('sha256')
+  .update(process.env.GATEWAY_ENCRYPTION_KEY||env.jwt||'novyx-dev-only').digest();
+
+export function encryptGatewaySecret(secret:string):string{
+  const iv=crypto.randomBytes(12);
+  const cipher=crypto.createCipheriv('aes-256-gcm',encKey(),iv);
+  const ct=Buffer.concat([cipher.update(secret,'utf8'),cipher.final()]);
+  return ['v1',iv.toString('base64'),cipher.getAuthTag().toString('base64'),ct.toString('base64')].join('.');
+}
+export function decryptGatewaySecret(enc:string):string{
+  const [v,iv,tag,ct]=String(enc||'').split('.');
+  if(v!=='v1'||!iv||!tag||!ct) throw new Error('gateway secret format invalid');
+  const decipher=crypto.createDecipheriv('aes-256-gcm',encKey(),Buffer.from(iv,'base64'));
+  decipher.setAuthTag(Buffer.from(tag,'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(ct,'base64')),decipher.final()]).toString('utf8');
+}
+export const maskId=(v?:string|null)=>{
+  const s=String(v||'').trim(); if(!s) return '';
+  return s.length<=4?'••••':'••••'+s.slice(-4);
+};
+
+// Admin API ke liye safe view: secret/enc kabhi bahar nahi.
+export function publicGatewayConfig(cfg:any){
+  const c=cfg||{};
+  return{
+    gatewayProvider:['paytm','razorpay'].includes(c.gatewayProvider)?c.gatewayProvider:'none',
+    gatewayEnabled:!!c.gatewayEnabled,
+    gatewayMode:c.gatewayMode==='live'?'live':'test',
+    gatewayMerchantId:c.gatewayMerchantId||'',
+    gatewayKeyIdMasked:maskId(c.gatewayKeyId),
+    gatewayHasSecret:!!c.gatewaySecretEnc,
+  };
+}
+export function gatewayReady(cfg:any):boolean{
+  const c=cfg||{};
+  return !!c.gatewayEnabled&&['paytm','razorpay'].includes(c.gatewayProvider)
+    &&!!String(c.gatewayMerchantId||c.gatewayKeyId||'').trim()&&!!c.gatewaySecretEnc;
+}
+
+// Merge admin gateway fields into paymentConfig. gatewaySecret write-only:
+// blank = purana secret rahega, 'CLEAR' = hatao (enable bhi band).
+export function mergeGatewayConfig(next:any,input:any,err:(s:number,c:string,m:string)=>Error){
+  if(input.gatewayProvider!==undefined){
+    if(!['none','paytm','razorpay'].includes(input.gatewayProvider))
+      throw err(400,'INVALID_GATEWAY_PROVIDER',"gatewayProvider must be 'none', 'paytm' or 'razorpay'");
+    next.gatewayProvider=input.gatewayProvider;
+  }
+  if(input.gatewayMode!==undefined){
+    if(!['test','live'].includes(input.gatewayMode))
+      throw err(400,'INVALID_GATEWAY_MODE',"gatewayMode must be 'test' or 'live'");
+    next.gatewayMode=input.gatewayMode;
+  }
+  for(const k of ['gatewayMerchantId','gatewayKeyId'])
+    if(input[k]!==undefined) next[k]=input[k]==null?undefined:String(input[k]).trim()||undefined;
+  if(input.gatewaySecret!==undefined&&String(input.gatewaySecret).trim()!==''){
+    if(String(input.gatewaySecret).trim()==='CLEAR'){ next.gatewaySecretEnc=undefined; next.gatewayEnabled=false; }
+    else next.gatewaySecretEnc=encryptGatewaySecret(String(input.gatewaySecret).trim());
+  }
+  if(input.gatewayEnabled!==undefined) next.gatewayEnabled=!!input.gatewayEnabled;
+  next.gatewayProvider=next.gatewayProvider||'none';
+  next.gatewayMode=next.gatewayMode||'test';
+  next.gatewayEnabled=!!next.gatewayEnabled;
+  if(next.gatewayEnabled&&!gatewayReady(next))
+    throw err(400,'GATEWAY_CONFIG_INCOMPLETE',
+      'Gateway enable karne ke liye provider, Merchant/Key ID aur secret — teeno chahiye. Keys na ho to gateway band rakho, QR + manual verify chalega.');
+  return next;
+}
+
+// ── Order payload builders (server-side, amount authoritative paise se) ────
+export function razorpayOrderPayload(opts:{amountPaise:number;bookingCode:string;attemptId:string}){
+  return{amount:Math.round(opts.amountPaise),currency:'INR',
+    receipt:opts.bookingCode,notes:{bookingCode:opts.bookingCode,paymentAttemptId:opts.attemptId}};
+}
+export function paytmOrderPayload(opts:{merchantId:string;amountPaise:number;bookingCode:string;attemptId:string;mode:'test'|'live'}){
+  return{body:{requestType:'Payment',mid:opts.merchantId,
+    websiteName:opts.mode==='live'?'DEFAULT':'WEBSTAGING',
+    orderId:`${opts.bookingCode}-${String(opts.attemptId).slice(-6)}`,
+    txnAmount:{value:(Math.round(opts.amountPaise)/100).toFixed(2),currency:'INR'},
+    userInfo:{custId:opts.bookingCode}}};
+}
+
+// ── Webhook signature verify ────────────────────────────────────────────────
+const timingSafeEq=(a:string,b:string)=>{
+  const ba=Buffer.from(a),bb=Buffer.from(b);
+  return ba.length===bb.length&&crypto.timingSafeEqual(ba,bb);
+};
+// Razorpay: HMAC-SHA256(rawBody, webhookSecret) hex, header x-razorpay-signature.
+export function verifyRazorpaySignature(rawBody:Buffer|string,signature:string,secret:string):boolean{
+  if(!signature||!secret) return false;
+  const expected=crypto.createHmac('sha256',secret).update(rawBody).digest('hex');
+  return timingSafeEq(expected,String(signature).trim().toLowerCase());
+}
+// Paytm checksum: AES-128-CBC(sha256(sortedValues|salt)+salt, merchantKey).
+const PAYTM_IV='@@@@&&&&####$$$$';
+export function paytmChecksum(params:Record<string,string>,merchantKey:string,salt=crypto.randomBytes(2).toString('hex')):string{
+  const data=Object.keys(params).sort().map(k=>params[k]).join('|');
+  const hash=crypto.createHash('sha256').update(`${data}|${salt}`).digest('hex');
+  const key=Buffer.from(merchantKey.padEnd(16,'\0').slice(0,16),'utf8');
+  const cipher=crypto.createCipheriv('aes-128-cbc',key,Buffer.from(PAYTM_IV,'utf8'));
+  return Buffer.concat([cipher.update(hash+salt,'utf8'),cipher.final()]).toString('base64');
+}
+export function verifyPaytmChecksum(params:Record<string,string>,checksum:string,merchantKey:string):boolean{
+  try{
+    const key=Buffer.from(merchantKey.padEnd(16,'\0').slice(0,16),'utf8');
+    const decipher=crypto.createDecipheriv('aes-128-cbc',key,Buffer.from(PAYTM_IV,'utf8'));
+    const plain=Buffer.concat([decipher.update(Buffer.from(checksum,'base64')),decipher.final()]).toString('utf8');
+    const salt=plain.slice(-4),hash=plain.slice(0,-4);
+    const data=Object.keys(params).sort().map(k=>params[k]).join('|');
+    const expected=crypto.createHash('sha256').update(`${data}|${salt}`).digest('hex');
+    return timingSafeEq(expected,hash);
+  }catch{ return false; }
+}
