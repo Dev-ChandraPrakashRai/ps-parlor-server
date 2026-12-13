@@ -1,5 +1,5 @@
 import {Router} from 'express'; import {hashPassword} from '../utils/password'; import crypto from 'crypto'; import {Types} from 'mongoose';
-import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,PaymentAttempt,Coupon,GamingExperience,Notification,PushSubscription} from '../models';
+import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,PaymentAttempt,Coupon,GamingExperience,Notification,PushSubscription,AdminAlert} from '../models';
 import {env} from '../config/env';
 import {createHold,resolveExperience} from '../services/availability.service';
 import {createBookingFromHold,cancelBooking,reschedule,quoteBooking} from '../services/booking.service';
@@ -614,7 +614,7 @@ admin.get('/alerts',async(req,res,next)=>{try{
   const parsed=/^\d+$/.test(sinceRaw)?new Date(+sinceRaw):(sinceRaw?new Date(sinceRaw):null);
   const from=parsed&&!isNaN(parsed.getTime())?parsed:new Date(Date.now()-60000);
   const today=istTodayStr(), nowMin=istNowMinutes();
-  const [newBookings,claimed,pays,cancelled,activated,completed,endingSoon,upiPendingIds,reconAttempts,reconCount]=await Promise.all([
+  const [newBookings,claimed,pays,cancelled,activated,completed,endingSoon,upiPendingIds,reconAttempts,reconCount,connectAlerts]=await Promise.all([
     popBooking(Booking.find({createdAt:{$gt:from},status:{$ne:'cancelled'}}).sort({createdAt:1}).limit(20)),
     popBooking(Booking.find({paymentClaimedAt:{$gt:from},paymentStatus:'upi_pending'}).sort({paymentClaimedAt:1}).limit(20)),
     Payment.find({createdAt:{$gt:from},status:'paid',kind:'collection'}).sort({createdAt:1}).limit(20).populate({path:'bookingId',select:'code'}),
@@ -627,6 +627,8 @@ admin.get('/alerts',async(req,res,next)=>{try{
     // so they surface via the attempt, not the booking claim fields.
     PaymentAttempt.find({status:'reconciliation_required',claimedAt:{$gt:from}}).sort({claimedAt:1}).limit(20),
     PaymentAttempt.find({status:'reconciliation_required'}).select('bookingId'),
+    // Durable Navi Connect evidence alerts (persisted, poll-gap proof).
+    AdminAlert.find({createdAt:{$gt:from}}).sort({createdAt:1}).limit(20),
   ]);
   const ev=(b:any,fields:any)=>({bookingCode:b.code,bookingId:String(b._id),...fields});
   const pendingUpi=upiPendingIds.length+
@@ -652,6 +654,7 @@ admin.get('/alerts',async(req,res,next)=>{try{
     // at = moment it entered the 5-min window (stable, never in the future,
     // so changeSeq can never jump ahead of real events). Returned on every
     // poll while in-window; client dedupes by id.
+    ...connectAlerts.map((a:any)=>({id:`connect-${a._id}`,type:'connect_evidence',at:a.createdAt,title:a.title,bookingId:a.bookingId?String(a.bookingId):null,attemptId:a.attemptId?String(a.attemptId):null,observationId:a.observationId?String(a.observationId):null,caseId:a.caseId?String(a.caseId):null,text:a.body||a.title})),
     ...endingSoon.filter((b:any)=>b.endMin-nowMin>0&&b.endMin-nowMin<=5)
       .map((b:any)=>ev(b,{id:`ending-${b._id}-${b.endMin}`,type:'session_ending',
         at:new Date(new Date(`${b.date}T${toHHMM(b.endMin)}:00+05:30`).getTime()-5*60000),

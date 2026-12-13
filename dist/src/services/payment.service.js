@@ -249,6 +249,7 @@ async function createAttempt(booking, config, now = new Date(), provider, attach
         bookingId: booking._id, customerId: booking.userId,
         amountPaise: (0, exports.amountPaiseOf)(booking),
         recipientVpaSnapshot: config.recipientVpa || undefined,
+        receivingAccountId: config.recipientVpa && /navi/i.test(config.recipientVpa) ? 'navi' : (config.recipientVpa || undefined),
         recipientNameSnapshot: config.registeredName || undefined,
         paymentMode: config.paymentMode,
         paymentProvider: 'manual_upi',

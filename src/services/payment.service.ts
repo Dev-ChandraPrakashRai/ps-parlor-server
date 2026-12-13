@@ -236,6 +236,7 @@ async function createAttempt(booking:any,config:ResolvedPaymentConfig,now=new Da
     bookingId:booking._id,customerId:booking.userId,
     amountPaise:amountPaiseOf(booking),
     recipientVpaSnapshot:config.recipientVpa||undefined,
+    receivingAccountId:config.recipientVpa&&/navi/i.test(config.recipientVpa)?'navi':(config.recipientVpa||undefined),
     recipientNameSnapshot:config.registeredName||undefined,
     paymentMode:config.paymentMode,
     paymentProvider:'manual_upi',

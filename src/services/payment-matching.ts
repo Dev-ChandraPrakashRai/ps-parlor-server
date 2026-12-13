@@ -34,6 +34,9 @@ export interface MatchCandidate{
   createdAt:Date|string|number;
   expiresAt?:Date|string|number|null;
   transactionReference?:string|null;  // claimed UTR, if any
+  references?:string[];               // other exact refs (booking code, ...)
+  receivingAccountId?:string|null;    // logical observer account ('navi')
+  accountAliases?:string[];           // exact VPAs this candidate accepts
 }
 export interface MatchOptions{
   // Observation may precede attempt creation slightly (clock skew / alert
@@ -47,8 +50,14 @@ export interface MatchOptions{
   // PAYMENT_ATTEMPT_TTL_MS in payment.service). Default 10 minutes.
   defaultWindowMs?:number;
 }
+export type ConnectMatchStatus='POSSIBLE_MATCH'|'EVIDENCE_MATCHED'|'AMBIGUOUS'|'UNMATCHED'|'DUPLICATE_EVIDENCE'|'REVIEW_REQUIRED';
 export interface MatchResult{
   outcome:'evidence_attach_pending'|'reconciliation_required'|'no_match';
+  // Navi Connect status vocabulary, derived from the same decision:
+  // single+exact reference=EVIDENCE_MATCHED, single amount/account/window
+  // only=POSSIBLE_MATCH, multiple=AMBIGUOUS, late/closed=REVIEW_REQUIRED,
+  // none=UNMATCHED. (DUPLICATE_EVIDENCE is decided before matching.)
+  matchStatus:ConnectMatchStatus;
   candidateId:string|null;        // set only for evidence_attach_pending
   candidateIds:string[];          // all plausible candidates considered
   utrMatched:boolean;             // evidence UTR == candidate claimed UTR
@@ -65,8 +74,9 @@ const ELIGIBLE=new Set(['awaiting_payment','verification_pending','reconciliatio
 export function matchObserverEvidence(evidence:ObserverEvidence,
   candidates:MatchCandidate[],opts:MatchOptions={}):MatchResult{
   const reasons:string[]=[];
-  const none=(outcome:MatchResult['outcome'],ids:string[],utrMatched=false):MatchResult=>({
-    outcome,candidateId:null,candidateIds:ids,utrMatched,
+  const none=(outcome:MatchResult['outcome'],ids:string[],utrMatched=false,
+    matchStatus:ConnectMatchStatus=outcome==='no_match'?'UNMATCHED':'REVIEW_REQUIRED'):MatchResult=>({
+    outcome,matchStatus,candidateId:null,candidateIds:ids,utrMatched,
     verificationStatus:null,markBookingPaid:false,reasons});
 
   const amountPaise=evidence?.amountPaise;
@@ -86,31 +96,33 @@ export function matchObserverEvidence(evidence:ObserverEvidence,
   for(const c of candidates||[]){
     // Exact amount + exact receiving account are both mandatory.
     if(c.amountPaise!==amountPaise) continue;
-    const candAccount=normAccount(c.receivingAccount||c.recipientVpaSnapshot);
-    if(!candAccount||candAccount!==account) continue;
+    const candAccounts=[c.receivingAccount,c.recipientVpaSnapshot,c.receivingAccountId,
+      ...(c.accountAliases||[])].map(normAccount).filter(Boolean);
+    if(!candAccounts.includes(account)) continue;
     const createdMs=toMs(c.createdAt);
     if(!Number.isFinite(createdMs)) continue;
     const expiresMs=c.expiresAt?toMs(c.expiresAt):createdMs+defaultWindowMs;
     if(observedMs<createdMs-windowBeforeMs) continue;          // before window
     if(observedMs>expiresMs+windowAfterExpiryMs) continue;     // too late to attribute
     const claimedUtr=normUtr(c.transactionReference);
-    if(utr&&claimedUtr&&claimedUtr!==utr) continue;           // UTR contradicts claim
+    const refs=[claimedUtr,...(c.references||[]).map(normUtr)].filter(Boolean);
+    if(utr&&claimedUtr&&claimedUtr!==utr&&!refs.includes(utr)) continue; // contradicts claim
     if(ELIGIBLE.has(c.status)&&observedMs<=expiresMs) plausible.push(c);
     else lateOrClosed.push(c); // expired/rejected/verified/... or after expiry
   }
 
   // Exact UTR match among plausible candidates wins outright.
   if(utr){
-    const utrHits=plausible.filter(c=>normUtr(c.transactionReference)===utr);
+    const utrHits=plausible.filter(c=>[normUtr(c.transactionReference),...(c.references||[]).map(normUtr)].includes(utr));
     if(utrHits.length===1){
       reasons.push('exact amount + receiving account + time window + UTR match');
-      return{outcome:'evidence_attach_pending',candidateId:String(utrHits[0].id),
+      return{outcome:'evidence_attach_pending',matchStatus:'EVIDENCE_MATCHED',candidateId:String(utrHits[0].id),
         candidateIds:plausible.map(c=>String(c.id)),utrMatched:true,
         verificationStatus:'verification_pending',markBookingPaid:false,reasons};
     }
     if(utrHits.length>1){
       reasons.push('UTR matches multiple attempts — human reconciliation required');
-      return none('reconciliation_required',utrHits.map(c=>String(c.id)),true);
+      return none('reconciliation_required',utrHits.map(c=>String(c.id)),true,'AMBIGUOUS');
     }
   }
 
@@ -118,16 +130,16 @@ export function matchObserverEvidence(evidence:ObserverEvidence,
     reasons.push(utr
       ?'single candidate by exact amount + receiving account + time window; evidence UTR attached for admin verification'
       :'single candidate by exact amount + receiving account + time window (no UTR in evidence)');
-    return{outcome:'evidence_attach_pending',candidateId:String(plausible[0].id),
+    return{outcome:'evidence_attach_pending',matchStatus:'POSSIBLE_MATCH',candidateId:String(plausible[0].id),
       candidateIds:[String(plausible[0].id)],utrMatched:false,
       verificationStatus:'verification_pending',markBookingPaid:false,reasons};
   }
   if(plausible.length>1){
     reasons.push(`${plausible.length} attempts match amount + account + window — ambiguous, amount alone never confirms`);
-    return none('reconciliation_required',plausible.map(c=>String(c.id)));
+    return none('reconciliation_required',plausible.map(c=>String(c.id)),false,'AMBIGUOUS');
   }
   if(lateOrClosed.length>0){
-    const utrHit=!!utr&&lateOrClosed.some(c=>normUtr(c.transactionReference)===utr);
+    const utrHit=!!utr&&lateOrClosed.some(c=>[normUtr(c.transactionReference),...(c.references||[]).map(normUtr)].includes(utr));
     reasons.push(utrHit
       ?'evidence UTR matches a closed/expired attempt — reconciliation required'
       :'only expired/closed attempts match amount + account + window — reconciliation required');

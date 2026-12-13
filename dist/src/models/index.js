@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.PushSubscription = exports.PushConfig = exports.GamingExperience = exports.Otp = exports.Notification = exports.Coupon = exports.AdminSession = exports.WebhookEvent = exports.PaymentAttempt = exports.Payment = exports.Booking = exports.BookingHold = exports.Game = exports.GamingStation = exports.ConsoleType = exports.Parlor = exports.User = void 0;
+exports.AdminAlert = exports.BankStatementRecord = exports.PaymentReconciliationCase = exports.PaymentObservation = exports.ConnectChallenge = exports.DeviceNonce = exports.ConnectPairingCode = exports.ObserverDevice = exports.CONNECT_MATCH_STATUSES = exports.PushSubscription = exports.PushConfig = exports.GamingExperience = exports.Otp = exports.Notification = exports.Coupon = exports.AdminSession = exports.WebhookEvent = exports.PaymentAttempt = exports.Payment = exports.Booking = exports.BookingHold = exports.Game = exports.GamingStation = exports.ConsoleType = exports.Parlor = exports.User = void 0;
 const mongoose_1 = require("mongoose");
 const req = { type: String, required: true };
 exports.User = (0, mongoose_1.model)('User', new mongoose_1.Schema({ name: req, phone: { type: String, required: true, unique: true, index: true }, email: { type: String, sparse: true, unique: true, index: true }, googleId: { type: String, sparse: true, unique: true, index: true }, age: Number, phoneSet: { type: Boolean, default: false }, passwordHash: req, avatar: String, role: { type: String, enum: ['customer', 'admin', 'staff'], default: 'customer' }, status: { type: String, enum: ['active', 'blocked'], default: 'active' }, refreshTokenHash: String, pushToken: String }, { timestamps: true }));
@@ -36,7 +36,7 @@ exports.GamingStation = (0, mongoose_1.model)('GamingStation', new mongoose_1.Sc
 exports.Game = (0, mongoose_1.model)('Game', new mongoose_1.Schema({ title: req, description: String, cover: String, genre: String, consoleSlugs: [String], multiplayer: String, minPlayers: { type: Number, default: 1 }, maxPlayers: { type: Number, default: 4 }, featured: { type: Boolean, default: false }, status: { type: String, default: 'active' } }, { timestamps: true }));
 exports.BookingHold = (0, mongoose_1.model)('BookingHold', new mongoose_1.Schema({ userId: { type: mongoose_1.Types.ObjectId, ref: 'User', required: true }, stationId: { type: mongoose_1.Types.ObjectId, ref: 'GamingStation', required: true, index: true }, parlorId: { type: mongoose_1.Types.ObjectId, ref: 'Parlor' }, date: { type: String, required: true, index: true }, startMin: { type: Number, required: true }, endMin: { type: Number, required: true }, expiresAt: { type: Date, required: true, index: true }, experienceId: { type: mongoose_1.Types.ObjectId, ref: 'GamingExperience' }, experienceSlug: String, experienceName: String, experienceNameSnapshot: String, playerCount: { type: Number, default: 1 }, gameIds: [{ type: mongoose_1.Types.ObjectId, ref: 'Game' }], pricePerHourPerPersonPaise: Number, durationHours: Number, subtotalPaise: Number, discountPaise: { type: Number, default: 0 }, totalPaise: Number, couponCode: String, status: { type: String, enum: ['active', 'converted', 'expired', 'released'], default: 'active' } }, { timestamps: true }));
 exports.BookingHold.schema.index({ stationId: 1, date: 1, startMin: 1, endMin: 1 });
-exports.Booking = (0, mongoose_1.model)('Booking', new mongoose_1.Schema({ code: { type: String, unique: true, index: true }, userId: { type: mongoose_1.Types.ObjectId, ref: 'User', required: true, index: true }, parlorId: { type: mongoose_1.Types.ObjectId, ref: 'Parlor', required: true }, stationId: { type: mongoose_1.Types.ObjectId, ref: 'GamingStation', required: true }, consoleTypeId: { type: mongoose_1.Types.ObjectId, ref: 'ConsoleType' }, date: req, start: req, end: req, startMin: Number, endMin: Number, durationHours: Number, gameIds: [{ type: mongoose_1.Types.ObjectId, ref: 'Game' }], source: { type: String, enum: ['app', 'walkin', 'web'], default: 'app' }, paymentMethod: String, experienceId: { type: mongoose_1.Types.ObjectId, ref: 'GamingExperience' }, experienceSlug: String, experienceName: String, experienceNameSnapshot: String, playerCount: { type: Number, default: 1 }, pricePerHourPerPersonPaise: Number, subtotalPaise: Number, discountPaise: Number, totalPaise: Number, idempotencyKey: { type: String, unique: true, sparse: true, index: true }, subtotal: Number, tax: Number, discount: Number, total: Number, couponCode: String, paymentStatus: { type: String, enum: ['pending', 'paid', 'pay_at_parlor', 'upi_pending', 'failed', 'refunded', 'refund_pending'], default: 'pending' }, status: { type: String, enum: ['pending', 'confirmed', 'checked_in', 'completed', 'cancelled', 'expired', 'payment_failed'], default: 'pending' }, qrToken: { type: String, unique: true, index: true }, version: { type: Number, default: 1 }, checkedInAt: Date, actualEndAt: Date, extraDue: { type: Number, default: 0 }, extensions: [{ extraHours: Number, extraCharge: Number, at: Date }], paymentReference: String, paymentClaimedAt: Date, cancel: { reason: String, fee: Number, refundAmount: Number, refundStatus: String, at: Date }, rescheduleHistory: [{ fromDate: String, toDate: String, fromStart: String, toStart: String, at: Date }] }, { timestamps: true }));
+exports.Booking = (0, mongoose_1.model)('Booking', new mongoose_1.Schema({ code: { type: String, unique: true, index: true }, userId: { type: mongoose_1.Types.ObjectId, ref: 'User', required: true, index: true }, parlorId: { type: mongoose_1.Types.ObjectId, ref: 'Parlor', required: true }, stationId: { type: mongoose_1.Types.ObjectId, ref: 'GamingStation', required: true }, consoleTypeId: { type: mongoose_1.Types.ObjectId, ref: 'ConsoleType' }, date: req, start: req, end: req, startMin: Number, endMin: Number, durationHours: Number, gameIds: [{ type: mongoose_1.Types.ObjectId, ref: 'Game' }], source: { type: String, enum: ['app', 'walkin', 'web'], default: 'app' }, paymentMethod: String, experienceId: { type: mongoose_1.Types.ObjectId, ref: 'GamingExperience' }, experienceSlug: String, experienceName: String, experienceNameSnapshot: String, playerCount: { type: Number, default: 1 }, pricePerHourPerPersonPaise: Number, subtotalPaise: Number, discountPaise: Number, totalPaise: Number, idempotencyKey: { type: String, unique: true, sparse: true, index: true }, subtotal: Number, tax: Number, discount: Number, total: Number, couponCode: String, paymentStatus: { type: String, enum: ['pending', 'paid', 'pay_at_parlor', 'upi_pending', 'failed', 'refunded', 'refund_pending'], default: 'pending' }, status: { type: String, enum: ['pending', 'confirmed', 'checked_in', 'completed', 'cancelled', 'expired', 'payment_failed'], default: 'pending' }, qrToken: { type: String, unique: true, index: true }, version: { type: Number, default: 1 }, checkedInAt: Date, actualEndAt: Date, extraDue: { type: Number, default: 0 }, extensions: [{ extraHours: Number, extraCharge: Number, at: Date }], paymentReference: String, paymentClaimedAt: Date, paymentEvidenceDetectedAt: Date, paymentEvidenceObservationId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentObservation' }, paymentEvidenceStatus: String, cancel: { reason: String, fee: Number, refundAmount: Number, refundStatus: String, at: Date }, rescheduleHistory: [{ fromDate: String, toDate: String, fromStart: String, toStart: String, at: Date }] }, { timestamps: true }));
 exports.Booking.schema.index({ stationId: 1, date: 1, startMin: 1, endMin: 1 });
 exports.Payment = (0, mongoose_1.model)('Payment', new mongoose_1.Schema({ bookingId: { type: mongoose_1.Types.ObjectId, ref: 'Booking', index: true }, userId: { type: mongoose_1.Types.ObjectId, ref: 'User' }, provider: { type: String, default: 'razorpay' }, providerOrderId: String, providerPaymentId: String, amount: Number, currency: { type: String, default: 'INR' }, status: { type: String, enum: ['created', 'paid', 'failed', 'pending'], default: 'created' }, method: String, kind: { type: String, enum: ['collection', 'refund'], default: 'collection' }, channel: String, transactionReference: { type: String, index: true }, occurredAt: Date, idempotencyKey: String, meta: Object }, { timestamps: true }));
 // One UPI payment attempt per booking payment window (10 min). Amount and
@@ -56,6 +56,9 @@ exports.PaymentAttempt = (0, mongoose_1.model)('PaymentAttempt', new mongoose_1.
     customerId: { type: mongoose_1.Types.ObjectId, ref: 'User', required: true, index: true },
     amountPaise: { type: Number, required: true },
     recipientVpaSnapshot: String,
+    receivingAccountId: String, // logical observer account, e.g. 'navi'
+    evidenceDetectedAt: Date,
+    evidenceObservationId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentObservation' },
     recipientNameSnapshot: String,
     paymentMode: { type: String, enum: ['manual_qr', 'merchant_intent'], default: 'manual_qr' },
     transactionReference: { type: String, index: true, sparse: true },
@@ -118,3 +121,117 @@ exports.GamingExperience = (0, mongoose_1.model)('GamingExperience', new mongoos
 // redeploys; privateKey is select:false so it never leaks via a stray query.
 exports.PushConfig = (0, mongoose_1.model)('PushConfig', new mongoose_1.Schema({ key: { type: String, unique: true, index: true, default: 'vapid' }, publicKey: req, privateKey: { type: String, required: true, select: false } }, { timestamps: true }));
 exports.PushSubscription = (0, mongoose_1.model)('PushSubscription', new mongoose_1.Schema({ endpoint: { type: String, required: true, unique: true, index: true }, keys: { p256dh: req, auth: req }, deviceId: String, lastSeenAt: Date }, { timestamps: true }));
+// ── NOVYX Navi Connect (observer evidence) ──────────────────────────────────
+// An observer device (admin-paired Android phone watching the receiving
+// account's credit alerts) may ONLY submit evidence. Evidence never marks a
+// booking paid: matching attaches it to a PaymentAttempt/Booking for admin
+// verification (existing verifyPayment), exactly like a UTR claim.
+// receivingAccountId is the LOGICAL account label ('navi' default); the exact
+// VPA credited travels as receivingAccount when the alert carries it.
+exports.CONNECT_MATCH_STATUSES = ['POSSIBLE_MATCH', 'EVIDENCE_MATCHED', 'AMBIGUOUS', 'UNMATCHED', 'DUPLICATE_EVIDENCE', 'REVIEW_REQUIRED'];
+exports.ObserverDevice = (0, mongoose_1.model)('ObserverDevice', new mongoose_1.Schema({
+    deviceId: { type: String, required: true, unique: true, index: true },
+    name: String, platform: String, appVersion: String,
+    publicKeyPem: { type: String, required: true },
+    publicKeyJwk: Object,
+    keyFingerprint: { type: String, index: true },
+    receivingAccountId: { type: String, default: 'navi', index: true },
+    scopes: { type: [String], default: ['evidence:write', 'heartbeat'] },
+    status: { type: String, enum: ['active', 'revoked'], default: 'active', index: true },
+    pairedAt: Date, lastSeenAt: Date, lastHeartbeatAt: Date, lastEvidenceAt: Date,
+    health: Object, // last heartbeat payload (battery, notification access, ...)
+    revokedAt: Date, revokedBy: String,
+}, { timestamps: true }));
+// Pairing codes: only the SHA-256 hash is stored; 2-minute, single-use
+// (consumed atomically via findOneAndUpdate on usedAt:null). TTL cleans up.
+exports.ConnectPairingCode = (0, mongoose_1.model)('ConnectPairingCode', new mongoose_1.Schema({
+    codeHash: { type: String, required: true, unique: true, index: true },
+    receivingAccountId: { type: String, default: 'navi' },
+    label: String, createdBy: String,
+    expiresAt: { type: Date, required: true, index: { expireAfterSeconds: 0 } },
+    usedAt: Date, usedByDeviceId: String,
+}, { timestamps: true }));
+// Signed-request replay store: one row per (device, nonce) seen inside the
+// timestamp window; TTL expiry after the window makes reuse impossible while
+// the timestamp would still be accepted.
+exports.DeviceNonce = (0, mongoose_1.model)('DeviceNonce', new mongoose_1.Schema({
+    deviceId: { type: String, required: true, index: true },
+    nonce: { type: String, required: true },
+    expiresAt: { type: Date, required: true, index: { expireAfterSeconds: 0 } },
+}, { timestamps: true }));
+exports.DeviceNonce.schema.index({ deviceId: 1, nonce: 1 }, { unique: true, name: 'device_nonce_unique' });
+// Server challenges issued to a signed device; stored hashed, single-use.
+exports.ConnectChallenge = (0, mongoose_1.model)('ConnectChallenge', new mongoose_1.Schema({
+    deviceId: { type: String, required: true, index: true },
+    challengeHash: { type: String, required: true },
+    expiresAt: { type: Date, required: true, index: { expireAfterSeconds: 0 } },
+    usedAt: Date,
+}, { timestamps: true }));
+exports.PaymentObservation = (0, mongoose_1.model)('PaymentObservation', new mongoose_1.Schema({
+    eventId: { type: String, required: true, unique: true, index: true },
+    deviceId: { type: String, index: true }, // null for statement imports
+    source: { type: String, default: 'notification' }, // notification|sms|email|statement|manual
+    receivingAccountId: { type: String, default: 'navi', index: true },
+    receivingAccount: String, // exact VPA/account credited, when known
+    amountPaise: { type: Number, required: true, index: true },
+    currency: { type: String, default: 'INR' },
+    reference: { type: String, index: true, sparse: true }, // UTR / bank reference, normalized
+    payerName: String, payerVpa: String,
+    observedAt: { type: Date, required: true, index: true },
+    receivedAt: { type: Date, default: Date.now },
+    appPackage: String, rawText: String, rawTextHash: String,
+    payloadHash: String,
+    matchStatus: { type: String, enum: exports.CONNECT_MATCH_STATUSES, default: 'UNMATCHED', index: true },
+    matchedAttemptId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentAttempt', index: true, sparse: true },
+    matchedBookingId: { type: mongoose_1.Types.ObjectId, ref: 'Booking', index: true, sparse: true },
+    candidateAttemptIds: [{ type: mongoose_1.Types.ObjectId, ref: 'PaymentAttempt' }],
+    candidateBookingIds: [{ type: mongoose_1.Types.ObjectId, ref: 'Booking' }],
+    reasons: [String],
+    duplicateOf: { type: mongoose_1.Types.ObjectId, ref: 'PaymentObservation' },
+    statementRecordId: { type: mongoose_1.Types.ObjectId, ref: 'BankStatementRecord' },
+}, { timestamps: true }));
+exports.PaymentObservation.schema.index({ receivingAccountId: 1, amountPaise: 1, observedAt: -1 });
+exports.PaymentObservation.schema.index({ reference: 1, amountPaise: 1 });
+// One reconciliation case per observation that needs a human (or matched and
+// awaits admin verification). matchStatus mirrors the observation; case
+// status is the workflow state.
+exports.PaymentReconciliationCase = (0, mongoose_1.model)('PaymentReconciliationCase', new mongoose_1.Schema({
+    observationId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentObservation', required: true, unique: true, index: true },
+    matchStatus: { type: String, enum: exports.CONNECT_MATCH_STATUSES, index: true },
+    status: { type: String, enum: ['OPEN', 'RESOLVED', 'DISMISSED'], default: 'OPEN', index: true },
+    receivingAccountId: { type: String, default: 'navi' },
+    amountPaise: Number, reference: String,
+    candidateAttemptIds: [{ type: mongoose_1.Types.ObjectId, ref: 'PaymentAttempt' }],
+    candidateBookingIds: [{ type: mongoose_1.Types.ObjectId, ref: 'Booking' }],
+    selectedAttemptId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentAttempt' },
+    selectedBookingId: { type: mongoose_1.Types.ObjectId, ref: 'Booking' },
+    resolution: String, note: String, resolvedBy: String, resolvedAt: Date,
+    alertedAt: Date,
+}, { timestamps: true }));
+exports.BankStatementRecord = (0, mongoose_1.model)('BankStatementRecord', new mongoose_1.Schema({
+    importBatchId: { type: String, index: true },
+    receivingAccountId: { type: String, default: 'navi', index: true },
+    rowHash: { type: String, required: true, unique: true, index: true },
+    observedAt: { type: Date, index: true },
+    amountPaise: Number, // signed: credit positive, debit negative
+    direction: { type: String, enum: ['credit', 'debit'], index: true },
+    reference: { type: String, index: true, sparse: true },
+    description: String, balancePaise: Number,
+    matchStatus: { type: String, enum: exports.CONNECT_MATCH_STATUSES },
+    observationId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentObservation' },
+    raw: Object,
+}, { timestamps: true }));
+// Durable admin alerts (the /alerts feed is otherwise derived from bookings;
+// connect events need a persisted row so a poll gap never loses them).
+exports.AdminAlert = (0, mongoose_1.model)('AdminAlert', new mongoose_1.Schema({
+    type: { type: String, required: true, index: true },
+    title: { type: String, required: true }, body: String,
+    severity: { type: String, enum: ['info', 'warning', 'critical'], default: 'info' },
+    dedupeKey: { type: String, unique: true, sparse: true, index: true },
+    observationId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentObservation' },
+    caseId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentReconciliationCase' },
+    bookingId: { type: mongoose_1.Types.ObjectId, ref: 'Booking' },
+    attemptId: { type: mongoose_1.Types.ObjectId, ref: 'PaymentAttempt' },
+    deviceId: String,
+    readAt: Date,
+}, { timestamps: true }));

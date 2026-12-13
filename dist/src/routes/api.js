@@ -22,7 +22,8 @@ const experience_service_1 = require("../services/experience.service");
 const experiences_1 = require("../config/experiences");
 const google_user_service_1 = require("../services/google-user.service");
 const walkin_service_1 = require("../services/walkin.service");
-const push_service_1 = require("../services/push.service"); // admin PWA push, fire-and-forget, no phone/UTR in payload
+const push_service_1 = require("../services/push.service");
+const connect_service_1 = require("../services/connect.service"); // admin PWA push, fire-and-forget, no phone/UTR in payload
 const payment_service_1 = require("../services/payment.service");
 exports.api = (0, express_1.Router)();
 const ok = (res, d) => res.json({ data: d });
@@ -447,7 +448,9 @@ exports.api.get('/bookings/:id/payment-status', auth_1.requireAuth, async (req, 
         if (!b)
             return res.status(404).json({ error: 'NOT_FOUND' });
         const { attempt, serverNow, expiresAt } = await (0, payment_service_1.paymentStatusFor)(b);
-        ok(res, { bookingStatus: b.status, paymentStatus: b.paymentStatus, attempt, serverNow, expiresAt,
+        // Navi Connect evidence flag: detected != paid; admin verification decides.
+        const detected = await (0, connect_service_1.paymentDetectedFor)(b).catch(() => ({ paymentDetected: false, detectedAt: null, detectionStatus: null }));
+        ok(res, { bookingStatus: b.status, paymentStatus: b.paymentStatus, attempt, serverNow, expiresAt, ...detected,
             booking: { id: String(b._id), code: b.code, total: b.total, status: b.status, paymentStatus: b.paymentStatus } });
     }
     catch (e) {

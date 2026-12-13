@@ -4,7 +4,7 @@ import {requireAuth,Authed} from '../middleware/auth'; import {accessToken,refre
 import {slotsFor,createHold,stationsAvailability} from '../services/availability.service'; import {createBookingFromHold,validateCoupon,cancelBooking,reschedule,verifyRazorpaySignature,quoteBooking} from '../services/booking.service'; import {notify} from '../services/notification.service'; import {toMinutes} from '../utils/time'; import {listExperiences} from '../services/experience.service'; import {dbSlugFor,validatePlayerCount} from '../config/experiences';
 import {findOrCreateEmailUser,normalizeEmail} from '../services/google-user.service';
 import {isValidWalkinCode} from '../services/walkin.service';
-import {notifyAdminPush} from '../services/push.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
+import {notifyAdminPush} from '../services/push.service'; import {paymentDetectedFor} from '../services/connect.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
 import {buildUpiUri,resolvePaymentConfig,getOrCreatePaymentAttempt,paymentStatusFor,claimUpiPayment,bookingSummary,amountPaiseOf} from '../services/payment.service';
 export const api=Router(); const ok=(res:any,d:any)=>res.json({data:d});
 const pub=(res:any,sec=60)=>res.set('Cache-Control',`public, max-age=${sec}, stale-while-revalidate=${sec*5}`);
@@ -110,7 +110,9 @@ api.get('/bookings/:id/payment-status',requireAuth,async(req:Authed,res,next)=>{
   const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id});
   if(!b) return res.status(404).json({error:'NOT_FOUND'});
   const {attempt,serverNow,expiresAt}=await paymentStatusFor(b);
-  ok(res,{bookingStatus:b.status,paymentStatus:b.paymentStatus,attempt,serverNow,expiresAt,
+  // Navi Connect evidence flag: detected != paid; admin verification decides.
+  const detected=await paymentDetectedFor(b).catch(()=>({paymentDetected:false,detectedAt:null,detectionStatus:null}));
+  ok(res,{bookingStatus:b.status,paymentStatus:b.paymentStatus,attempt,serverNow,expiresAt,...detected,
     booking:{id:String(b._id),code:b.code,total:b.total,status:b.status,paymentStatus:b.paymentStatus}});
 }catch(e){next(e)}});
 // UTR claim: required + format-checked + duplicate-proof; never marks paid.
