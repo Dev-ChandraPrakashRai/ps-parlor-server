@@ -325,7 +325,14 @@ exports.api.get('/bookings/:id', auth_1.requireAuth, async (req, res, next) => {
     const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id }).populate('stationId parlorId gameIds consoleTypeId');
     if (!b)
         return res.status(404).json({ error: 'NOT_FOUND' });
-    const qr = await qrcode_1.default.toDataURL(b.qrToken);
+    let qr = '';
+    try {
+        const svg = await qrcode_1.default.toString(b.qrToken, { type: 'svg', margin: 1, width: 320 });
+        qr = 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
+    }
+    catch {
+        qr = '';
+    }
     ok(res, { ...b.toObject(), qrDataUrl: qr });
 }
 catch (e) {

@@ -64,6 +64,15 @@ async function createBookingFromHold(userId, holdId, opts) {
         await hold.save();
         throw Object.assign(new Error('Hold expired'), { status: 409, code: 'HOLD_EXPIRED' });
     }
+    // Duplicate guard: same user, same date, overlapping time par pehle se
+    // pending/confirmed booking hai to wahi return karo — payment page error
+    // par dobara book karne se dusri booking (dusra station) nahi banegi.
+    const dup = opts.adminWalkin ? null : await models_1.Booking.findOne({ userId, date: hold.date, status: { $in: ['pending', 'confirmed', 'checked_in'] }, startMin: { $lt: hold.endMin }, endMin: { $gt: hold.startMin } });
+    if (dup) {
+        hold.status = 'released';
+        await hold.save();
+        return dup;
+    }
     const st = await models_1.GamingStation.findById(hold.stationId);
     const ct = await models_1.ConsoleType.findById(st.consoleTypeId);
     const hours = (hold.endMin - hold.startMin) / 60;

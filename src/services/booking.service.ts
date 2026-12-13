@@ -18,6 +18,11 @@ export async function createBookingFromHold(userId:string,holdId:string,opts:{ga
  if(opts.idempotencyKey){ const existing:any=await Booking.findOne({idempotencyKey:opts.idempotencyKey,userId}); if(existing) return existing; }
  const hold:any=await BookingHold.findOne({_id:holdId,userId,status:'active'}); if(!hold) throw Object.assign(new Error('Hold not found or expired'),{status:409,code:'HOLD_EXPIRED'});
  if(hold.expiresAt<new Date()){ hold.status='expired'; await hold.save(); throw Object.assign(new Error('Hold expired'),{status:409,code:'HOLD_EXPIRED'}); }
+ // Duplicate guard: same user, same date, overlapping time par pehle se
+ // pending/confirmed booking hai to wahi return karo — payment page error
+ // par dobara book karne se dusri booking (dusra station) nahi banegi.
+ const dup:any=opts.adminWalkin?null:await Booking.findOne({userId,date:hold.date,status:{$in:['pending','confirmed','checked_in']},startMin:{$lt:hold.endMin},endMin:{$gt:hold.startMin}});
+ if(dup){ hold.status='released'; await hold.save(); return dup; }
  const st:any=await GamingStation.findById(hold.stationId); const ct:any=await ConsoleType.findById(st.consoleTypeId); const hours=(hold.endMin-hold.startMin)/60;
  // NOVYX: playerCount/experienceSlug may arrive on the booking body;
  // absent values fall back to the hold. A change re-quotes (and re-validates
