@@ -9,7 +9,7 @@ import {
 } from '../src/models';
 import {sha} from '../src/middleware/adminAuth';
 import {ADMIN_CREDENTIAL_VERSION} from '../src/config/admin.config';
-import {canonicalString,paymentDetectedFor} from '../src/services/connect.service';
+import {canonicalString,paymentDetectedFor,derToRawSignature,verifyDeviceSignature,verifyDeviceSignatureAsync} from '../src/services/connect.service';
 import {parseEvidenceText,parseStatementCsv} from '../src/services/connect-parser';
 import {__resetRateLimits} from '../src/routes/connect';
 
@@ -424,5 +424,24 @@ describe('revoke',()=>{
     expect(hb.status).toBe(403);expect(hb.json.error).toBe('DEVICE_REVOKED');
     const dev:any=await ObserverDevice.findOne({deviceId});
     expect(dev.status).toBe('revoked');
+  });
+});
+
+describe('device signature encodings (Samsung SIGNATURE_INVALID regression)',()=>{
+  it('DER and raw r||s both verify via node + WebCrypto paths',async()=>{
+    const {publicKey,privateKey}=crypto.generateKeyPairSync('ec',{namedCurve:'prime256v1'});
+    const pem=publicKey.export({type:'spki',format:'pem'}) as string;
+    const jwk=publicKey.export({format:'jwk'}) as any;
+    const canonical=canonicalString('POST','/api/connect/challenge','dev1','1797169320000','0123456789abcdef0123456789abcdef','{"a":1}');
+    const der=crypto.sign('sha256',Buffer.from(canonical),{key:privateKey,dsaEncoding:'der'});
+    const raw=derToRawSignature(der)!;
+    expect(raw.length).toBe(64);
+    expect(verifyDeviceSignature(pem,canonical,der.toString('base64'))).toBe(true);
+    expect(verifyDeviceSignature(pem,canonical,raw.toString('base64'))).toBe(true);
+    expect(verifyDeviceSignature(pem,canonical,raw.toString('base64url'))).toBe(true);
+    const device={publicKeyPem:pem,publicKeyJwk:jwk};
+    expect(await verifyDeviceSignatureAsync(device,canonical,der.toString('base64'))).toBe(true);
+    expect(await verifyDeviceSignatureAsync(device,canonical,raw.toString('base64'))).toBe(true);
+    expect(await verifyDeviceSignatureAsync(device,canonical+'x',raw.toString('base64'))).toBe(false);
   });
 });

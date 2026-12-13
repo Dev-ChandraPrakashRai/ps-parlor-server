@@ -151,17 +151,59 @@ export function canonicalString(method:string,path:string,deviceId:string,
   const bodyHash=sha256Hex(typeof rawBody==='string'?Buffer.from(rawBody):rawBody);
   return [String(method).toUpperCase(),path,deviceId,timestamp,nonce,bodyHash].join('\n');
 }
+// DER ECDSA signature -> raw r||s (64 bytes, JOSE/WebCrypto form).
+export function derToRawSignature(sig:Buffer):Buffer|null{
+  if(sig.length===64) return sig;
+  try{
+    let i=0;
+    if(sig[i++]!==0x30) return null;
+    let len=sig[i++];
+    if(len&0x80){ const n=len&0x7f; len=0; for(let k=0;k<n;k++) len=(len<<8)|sig[i++]; }
+    const readInt=():Buffer|null=>{
+      if(sig[i++]!==0x02) return null;
+      const l=sig[i++]; let v=sig.subarray(i,i+l); i+=l;
+      while(v.length>32&&v[0]===0) v=v.subarray(1);
+      if(v.length>32) return null;
+      return Buffer.concat([Buffer.alloc(32-v.length),v]);
+    };
+    const r=readInt(), s=readInt();
+    if(!r||!s) return null;
+    return Buffer.concat([r,s]);
+  }catch{ return null; }
+}
+const decodeSig=(b64:string):Buffer=>
+  Buffer.from(String(b64||'').trim().replace(/-/g,'+').replace(/_/g,'/'),'base64');
 export function verifyDeviceSignature(publicKeyPem:string,canonical:string,signatureB64:string):boolean{
-  let sig:Buffer;
-  try{ sig=Buffer.from(String(signatureB64||''),'base64'); }catch{ return false; }
+  const sig=decodeSig(signatureB64);
   if(!sig.length) return false;
-  const key=crypto.createPublicKey(publicKeyPem);
   const data=Buffer.from(canonical,'utf8');
-  try{ if(crypto.verify('sha256',data,{key,dsaEncoding:'der'},sig)) return true; }catch{/* try raw */}
-  if(sig.length===64){
-    try{ return crypto.verify('sha256',data,{key,dsaEncoding:'ieee-p1363'},sig); }catch{ return false; }
+  let key:crypto.KeyObject;
+  try{ key=crypto.createPublicKey(publicKeyPem); }catch{ return false; }
+  try{ if(crypto.verify('sha256',data,{key,dsaEncoding:'der'},sig)) return true; }catch{/* workerd: try raw */}
+  const raw=derToRawSignature(sig);
+  if(raw){
+    try{ return crypto.verify('sha256',data,{key,dsaEncoding:'ieee-p1363'},raw); }catch{ return false; }
   }
   return false;
+}
+// Cloudflare workerd's node:crypto verify rejected Android DER signatures
+// live (SIGNATURE_INVALID on a real Samsung, while Node verified the same
+// bytes) — WebCrypto subtle.verify is native to workerd, so it is the
+// authoritative path in authenticateDevice; node:crypto stays as fallback.
+export async function verifyDeviceSignatureAsync(device:any,canonical:string,signatureB64:string):Promise<boolean>{
+  const sig=decodeSig(signatureB64);
+  const raw=derToRawSignature(sig);
+  const subtle=(globalThis as any).crypto?.subtle;
+  if(raw&&subtle&&device?.publicKeyJwk?.x&&device?.publicKeyJwk?.y){
+    try{
+      const key=await subtle.importKey('jwk',
+        {kty:'EC',crv:'P-256',x:device.publicKeyJwk.x,y:device.publicKeyJwk.y},
+        {name:'ECDSA',namedCurve:'P-256'},false,['verify']);
+      if(await subtle.verify({name:'ECDSA',hash:'SHA-256'},key,raw,
+        Buffer.from(canonical,'utf8'))) return true;
+    }catch{/* fall through to node:crypto */}
+  }
+  return verifyDeviceSignature(device.publicKeyPem,canonical,signatureB64);
 }
 export async function authenticateDevice(req:any):Promise<any>{
   const deviceId=String(req.headers['x-device-id']||'');
@@ -183,7 +225,7 @@ export async function authenticateDevice(req:any):Promise<any>{
     throw connectErr(403,'DEVICE_REVOKED','This observer device has been revoked by admin');
   const path=String(req.originalUrl||req.url||'').split('?')[0];
   const canonical=canonicalString(req.method,path,deviceId,timestamp,nonce,req.rawBody??Buffer.alloc(0));
-  if(!verifyDeviceSignature(device.publicKeyPem,canonical,signature))
+  if(!await verifyDeviceSignatureAsync(device,canonical,signature))
     throw connectErr(401,'SIGNATURE_INVALID','Signature verification failed');
   // Replay store: insert wins, duplicate (deviceId,nonce) is a replay. Done
   // AFTER signature verification so attackers cannot burn a device's nonces.

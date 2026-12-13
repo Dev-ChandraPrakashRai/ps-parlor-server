@@ -330,7 +330,10 @@ async function makeBookingAttempt(amountPaise = 48000, over = {}) {
                     { eventId: 'evt-batch-2', amountPaise: -5 },
                 ] } });
         (0, vitest_1.expect)(r.status).toBe(200);
-        (0, vitest_1.expect)(r.json.data.accepted).toBe(1);
+        // Contract: accepted is the id list Android marks sent, results is detail.
+        (0, vitest_1.expect)(r.json.data.accepted).toEqual(['evt-batch-1']);
+        (0, vitest_1.expect)(r.json.data.acceptedCount).toBe(1);
+        (0, vitest_1.expect)(r.json.data.rejected).toEqual(['evt-batch-2']);
         (0, vitest_1.expect)(r.json.data.results[0].matchStatus).toBe('POSSIBLE_MATCH');
         (0, vitest_1.expect)(r.json.data.results[1].ok).toBe(false);
     });
@@ -378,6 +381,93 @@ async function makeBookingAttempt(amountPaise = 48000, over = {}) {
         (0, vitest_1.expect)(list.json.data.evidence[0].case).toBeTruthy();
     });
 });
+// Exact Android Navi Connect wire shape (ApiClient.java): register sends
+// publicKeySpkiBase64 and reads {data:{deviceId,challenge}}; heartbeat sends
+// pendingCount/listenerConnected; batch events carry id/sourceApp/
+// classification/senderName/title/body/postedAt and the app reads
+// {data:{accepted:[ids],results}}.
+(0, vitest_1.describe)('android contract alignment', () => {
+    const androidKeys = crypto_1.default.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const spkiBase64 = androidKeys.publicKey.export({ type: 'spki', format: 'der' })
+        .toString('base64');
+    let androidDeviceId = '';
+    (0, vitest_1.it)('register with publicKeySpkiBase64, answer challenge, heartbeat, batch evidence', async () => {
+        const { booking, attempt } = await makeBookingAttempt(43200);
+        const pc = await req('POST', '/api/admin/connect/pairing-code', { admin: true, body: {} });
+        (0, vitest_1.expect)(pc.status).toBe(201);
+        // Non-P-256 SPKI is rejected and does not consume the pairing code.
+        const rsa = crypto_1.default.generateKeyPairSync('rsa', { modulusLength: 2048 });
+        const bad = await req('POST', '/api/connect/register', { body: {
+                pairingCode: pc.json.data.pairingCode,
+                publicKeySpkiBase64: rsa.publicKey.export({ type: 'spki', format: 'der' })
+                    .toString('base64')
+            } });
+        (0, vitest_1.expect)(bad.status).toBe(400);
+        (0, vitest_1.expect)(bad.json.error).toBe('INVALID_PUBLIC_KEY');
+        const reg = await req('POST', '/api/connect/register', { body: {
+                pairingCode: pc.json.data.pairingCode, deviceName: 'samsung SM-S911B',
+                platform: 'android', appVersion: '1.0.0', publicKeySpkiBase64: spkiBase64,
+                signatureAlg: 'ECDSA-P256-SHA256'
+            } });
+        (0, vitest_1.expect)(reg.status).toBe(201);
+        androidDeviceId = reg.json.data.deviceId;
+        (0, vitest_1.expect)(androidDeviceId).toBeTruthy();
+        (0, vitest_1.expect)(reg.json.deviceId).toBe(androidDeviceId); // pre-envelope APK mirror
+        (0, vitest_1.expect)(reg.json.data.challenge).toBeTruthy();
+        const sign = { sign: androidDeviceId, signKey: androidKeys.privateKey };
+        const ch = await req('POST', '/api/connect/challenge', { ...sign, body: {
+                deviceId: androidDeviceId, challenge: reg.json.data.challenge
+            } });
+        (0, vitest_1.expect)(ch.status).toBe(200);
+        (0, vitest_1.expect)(ch.json.data).toMatchObject({ ok: true, challengeVerified: true });
+        const hb = await req('POST', '/api/connect/heartbeat', { ...sign, body: {
+                deviceId: androidDeviceId, appVersion: '1.0.0', pendingCount: 1, paused: false,
+                listenerConnected: true, sentAt: Date.now()
+            } });
+        (0, vitest_1.expect)(hb.status).toBe(200);
+        (0, vitest_1.expect)(hb.json.data.ok).toBe(true);
+        const now = Date.now();
+        const batch = await req('POST', '/api/connect/evidence/batch', { ...sign, body: {
+                deviceId: androidDeviceId, events: [{
+                        id: 'android-evt-1', eventId: 'android-evt-1', sourceApp: 'navi', source: 'navi',
+                        classification: 'INCOMING', amountPaise: 43200, senderName: 'RAHUL SHARMA',
+                        payerName: 'RAHUL SHARMA', title: 'Money received',
+                        body: '₹432.00 credited to your account from RAHUL SHARMA via UPI',
+                        rawText: 'Money received\n₹432.00 credited to your account from RAHUL SHARMA via UPI',
+                        postedAt: now, observedAt: now, capturedAt: now
+                    }]
+            } });
+        (0, vitest_1.expect)(batch.status).toBe(200);
+        (0, vitest_1.expect)(batch.json.data.accepted).toEqual(['android-evt-1']);
+        (0, vitest_1.expect)(batch.json.accepted).toEqual(['android-evt-1']); // top-level mirror
+        (0, vitest_1.expect)(batch.json.data.results).toHaveLength(1);
+        (0, vitest_1.expect)(batch.json.data.results[0]).toMatchObject({ eventId: 'android-evt-1',
+            ok: true, matchStatus: 'POSSIBLE_MATCH',
+            matchedBookingId: String(booking._id), matchedAttemptId: String(attempt._id) });
+        // Evidence only: booking is detected, never marked paid by the device.
+        const b = await models_1.Booking.findById(booking._id);
+        (0, vitest_1.expect)(b.paymentStatus).toBe('upi_pending');
+        (0, vitest_1.expect)(b.paymentEvidenceDetectedAt).toBeTruthy();
+        const mp = await req('POST', `/api/connect/bookings/${booking._id}/mark-paid`, { ...sign, body: { markPaid: true } });
+        (0, vitest_1.expect)(mp.status).toBe(404);
+        (0, vitest_1.expect)((await models_1.Booking.findById(booking._id)).paymentStatus)
+            .toBe('upi_pending');
+    });
+    (0, vitest_1.it)('legacy Android event shape (id/title/body/postedAt only) also ingests', async () => {
+        const sign = { sign: androidDeviceId, signKey: androidKeys.privateKey };
+        const now = Date.now();
+        const batch = await req('POST', '/api/connect/evidence/batch', { ...sign, body: {
+                deviceId: androidDeviceId, events: [{
+                        id: 'android-evt-legacy', sourceApp: 'navi', classification: 'INCOMING',
+                        amountPaise: 43200, senderName: 'RAHUL SHARMA', title: 'Money received',
+                        body: '₹432.00 credited', postedAt: now, capturedAt: now
+                    }]
+            } });
+        (0, vitest_1.expect)(batch.status).toBe(200);
+        (0, vitest_1.expect)(batch.json.data.accepted).toEqual(['android-evt-legacy']);
+        (0, vitest_1.expect)(batch.json.data.results[0].ok).toBe(true);
+    });
+});
 (0, vitest_1.describe)('revoke', () => {
     (0, vitest_1.it)('revoked device gets 403 on signed requests', async () => {
         const rev = await req('POST', `/api/admin/connect/devices/${deviceId}/revoke`, { admin: true, body: {} });
@@ -388,5 +478,23 @@ async function makeBookingAttempt(amountPaise = 48000, over = {}) {
         (0, vitest_1.expect)(hb.json.error).toBe('DEVICE_REVOKED');
         const dev = await models_1.ObserverDevice.findOne({ deviceId });
         (0, vitest_1.expect)(dev.status).toBe('revoked');
+    });
+});
+(0, vitest_1.describe)('device signature encodings (Samsung SIGNATURE_INVALID regression)', () => {
+    (0, vitest_1.it)('DER and raw r||s both verify via node + WebCrypto paths', async () => {
+        const { publicKey, privateKey } = crypto_1.default.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+        const pem = publicKey.export({ type: 'spki', format: 'pem' });
+        const jwk = publicKey.export({ format: 'jwk' });
+        const canonical = (0, connect_service_1.canonicalString)('POST', '/api/connect/challenge', 'dev1', '1797169320000', '0123456789abcdef0123456789abcdef', '{"a":1}');
+        const der = crypto_1.default.sign('sha256', Buffer.from(canonical), { key: privateKey, dsaEncoding: 'der' });
+        const raw = (0, connect_service_1.derToRawSignature)(der);
+        (0, vitest_1.expect)(raw.length).toBe(64);
+        (0, vitest_1.expect)((0, connect_service_1.verifyDeviceSignature)(pem, canonical, der.toString('base64'))).toBe(true);
+        (0, vitest_1.expect)((0, connect_service_1.verifyDeviceSignature)(pem, canonical, raw.toString('base64'))).toBe(true);
+        (0, vitest_1.expect)((0, connect_service_1.verifyDeviceSignature)(pem, canonical, raw.toString('base64url'))).toBe(true);
+        const device = { publicKeyPem: pem, publicKeyJwk: jwk };
+        (0, vitest_1.expect)(await (0, connect_service_1.verifyDeviceSignatureAsync)(device, canonical, der.toString('base64'))).toBe(true);
+        (0, vitest_1.expect)(await (0, connect_service_1.verifyDeviceSignatureAsync)(device, canonical, raw.toString('base64'))).toBe(true);
+        (0, vitest_1.expect)(await (0, connect_service_1.verifyDeviceSignatureAsync)(device, canonical + 'x', raw.toString('base64'))).toBe(false);
     });
 });

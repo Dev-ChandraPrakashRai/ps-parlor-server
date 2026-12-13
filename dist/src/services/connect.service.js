@@ -9,9 +9,12 @@ exports.createPairingCode = createPairingCode;
 exports.parseDevicePublicKey = parseDevicePublicKey;
 exports.registerDevice = registerDevice;
 exports.canonicalString = canonicalString;
+exports.derToRawSignature = derToRawSignature;
 exports.verifyDeviceSignature = verifyDeviceSignature;
+exports.verifyDeviceSignatureAsync = verifyDeviceSignatureAsync;
 exports.authenticateDevice = authenticateDevice;
 exports.issueChallenge = issueChallenge;
+exports.consumeChallenge = consumeChallenge;
 exports.recordHeartbeat = recordHeartbeat;
 exports.ingestEvidence = ingestEvidence;
 exports.paymentDetectedFor = paymentDetectedFor;
@@ -64,11 +67,29 @@ async function createPairingCode(opts = {}) {
     return { pairingCode, receivingAccountId, expiresAt, ttlSeconds: exports.PAIRING_TTL_MS / 1000 };
 }
 // ── device key handling ─────────────────────────────────────────────────────
+// Accepted wire forms (all must be EC P-256 / prime256v1):
+//   publicKeySpkiBase64 — base64 (or base64url) of the SPKI DER encoding;
+//                         this is what Android Keystore getEncoded() yields.
+//   publicKeyPem        — PEM SPKI ("-----BEGIN PUBLIC KEY-----...").
+//   publicKeyJwk        — JWK object (or JSON string) {kty:'EC',crv:'P-256',x,y}.
+//   publicKey           — any of the above, auto-detected.
 function parseDevicePublicKey(input) {
     let key;
     try {
         if (typeof input === 'string' && input.includes('BEGIN')) {
             key = crypto_1.default.createPublicKey(input);
+        }
+        else if (typeof input === 'string' && !input.trim().startsWith('{')) {
+            // SPKI DER, base64/base64url (Android publicKeySpkiBase64).
+            const b64 = input.trim().replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+            if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length < 40)
+                throw new Error('publicKeySpkiBase64 must be base64 SPKI DER');
+            const der = Buffer.from(b64, 'base64');
+            // Buffer.from is lenient about stray chars; require a clean round-trip
+            // (modulo padding) so garbage cannot silently decode to some key.
+            if (der.toString('base64').replace(/=+$/, '') !== b64.replace(/=+$/, ''))
+                throw new Error('publicKeySpkiBase64 is not valid base64');
+            key = crypto_1.default.createPublicKey({ key: der, format: 'der', type: 'spki' });
         }
         else {
             const jwk = typeof input === 'string' ? JSON.parse(input) : input;
@@ -78,7 +99,7 @@ function parseDevicePublicKey(input) {
         }
     }
     catch (e) {
-        throw (0, exports.connectErr)(400, 'INVALID_PUBLIC_KEY', `publicKey must be an EC P-256 JWK or PEM SPKI (${e.message})`);
+        throw (0, exports.connectErr)(400, 'INVALID_PUBLIC_KEY', `publicKey must be EC P-256 as publicKeySpkiBase64 (SPKI DER), publicKeyPem or publicKeyJwk (${e.message})`);
     }
     if (key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails?.namedCurve !== 'prime256v1')
         throw (0, exports.connectErr)(400, 'INVALID_PUBLIC_KEY', 'publicKey must be EC P-256 (prime256v1)');
@@ -90,7 +111,8 @@ async function registerDevice(body) {
     const code = (0, exports.normalizePairingCode)(body?.pairingCode);
     if (!code)
         throw (0, exports.connectErr)(400, 'PAIRING_CODE_REQUIRED', 'pairingCode is required');
-    const key = parseDevicePublicKey(body?.publicKeyJwk ?? body?.publicKeyPem ?? body?.publicKey);
+    const key = parseDevicePublicKey(body?.publicKeySpkiBase64 ?? body?.publicKeySpki ?? body?.publicKeyJwk
+        ?? body?.publicKeyPem ?? body?.publicKey);
     // Single-use: atomically consume only an unused, unexpired code.
     const claimed = await models_1.ConnectPairingCode.findOneAndUpdate({ codeHash: (0, exports.sha256Hex)(code), usedAt: null, expiresAt: { $gt: new Date() } }, { $set: { usedAt: new Date() } }, { returnDocument: 'after' });
     if (!claimed)
@@ -153,32 +175,88 @@ function canonicalString(method, path, deviceId, timestamp, nonce, rawBody) {
     const bodyHash = (0, exports.sha256Hex)(typeof rawBody === 'string' ? Buffer.from(rawBody) : rawBody);
     return [String(method).toUpperCase(), path, deviceId, timestamp, nonce, bodyHash].join('\n');
 }
-function verifyDeviceSignature(publicKeyPem, canonical, signatureB64) {
-    let sig;
+// DER ECDSA signature -> raw r||s (64 bytes, JOSE/WebCrypto form).
+function derToRawSignature(sig) {
+    if (sig.length === 64)
+        return sig;
     try {
-        sig = Buffer.from(String(signatureB64 || ''), 'base64');
+        let i = 0;
+        if (sig[i++] !== 0x30)
+            return null;
+        let len = sig[i++];
+        if (len & 0x80) {
+            const n = len & 0x7f;
+            len = 0;
+            for (let k = 0; k < n; k++)
+                len = (len << 8) | sig[i++];
+        }
+        const readInt = () => {
+            if (sig[i++] !== 0x02)
+                return null;
+            const l = sig[i++];
+            let v = sig.subarray(i, i + l);
+            i += l;
+            while (v.length > 32 && v[0] === 0)
+                v = v.subarray(1);
+            if (v.length > 32)
+                return null;
+            return Buffer.concat([Buffer.alloc(32 - v.length), v]);
+        };
+        const r = readInt(), s = readInt();
+        if (!r || !s)
+            return null;
+        return Buffer.concat([r, s]);
+    }
+    catch {
+        return null;
+    }
+}
+const decodeSig = (b64) => Buffer.from(String(b64 || '').trim().replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+function verifyDeviceSignature(publicKeyPem, canonical, signatureB64) {
+    const sig = decodeSig(signatureB64);
+    if (!sig.length)
+        return false;
+    const data = Buffer.from(canonical, 'utf8');
+    let key;
+    try {
+        key = crypto_1.default.createPublicKey(publicKeyPem);
     }
     catch {
         return false;
     }
-    if (!sig.length)
-        return false;
-    const key = crypto_1.default.createPublicKey(publicKeyPem);
-    const data = Buffer.from(canonical, 'utf8');
     try {
         if (crypto_1.default.verify('sha256', data, { key, dsaEncoding: 'der' }, sig))
             return true;
     }
-    catch { /* try raw */ }
-    if (sig.length === 64) {
+    catch { /* workerd: try raw */ }
+    const raw = derToRawSignature(sig);
+    if (raw) {
         try {
-            return crypto_1.default.verify('sha256', data, { key, dsaEncoding: 'ieee-p1363' }, sig);
+            return crypto_1.default.verify('sha256', data, { key, dsaEncoding: 'ieee-p1363' }, raw);
         }
         catch {
             return false;
         }
     }
     return false;
+}
+// Cloudflare workerd's node:crypto verify rejected Android DER signatures
+// live (SIGNATURE_INVALID on a real Samsung, while Node verified the same
+// bytes) — WebCrypto subtle.verify is native to workerd, so it is the
+// authoritative path in authenticateDevice; node:crypto stays as fallback.
+async function verifyDeviceSignatureAsync(device, canonical, signatureB64) {
+    const sig = decodeSig(signatureB64);
+    const raw = derToRawSignature(sig);
+    const subtle = globalThis.crypto?.subtle;
+    if (raw && subtle && device?.publicKeyJwk?.x && device?.publicKeyJwk?.y) {
+        try {
+            const key = await subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: device.publicKeyJwk.x, y: device.publicKeyJwk.y }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+            if (await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, raw, Buffer.from(canonical, 'utf8')))
+                return true;
+        }
+        catch { /* fall through to node:crypto */ }
+    }
+    return verifyDeviceSignature(device.publicKeyPem, canonical, signatureB64);
 }
 async function authenticateDevice(req) {
     const deviceId = String(req.headers['x-device-id'] || '');
@@ -203,7 +281,7 @@ async function authenticateDevice(req) {
         throw (0, exports.connectErr)(403, 'DEVICE_REVOKED', 'This observer device has been revoked by admin');
     const path = String(req.originalUrl || req.url || '').split('?')[0];
     const canonical = canonicalString(req.method, path, deviceId, timestamp, nonce, req.rawBody ?? Buffer.alloc(0));
-    if (!verifyDeviceSignature(device.publicKeyPem, canonical, signature))
+    if (!await verifyDeviceSignatureAsync(device, canonical, signature))
         throw (0, exports.connectErr)(401, 'SIGNATURE_INVALID', 'Signature verification failed');
     // Replay store: insert wins, duplicate (deviceId,nonce) is a replay. Done
     // AFTER signature verification so attackers cannot burn a device's nonces.
@@ -228,17 +306,30 @@ async function issueChallenge(device) {
         challengeHash: (0, exports.sha256Hex)(challenge), expiresAt });
     return { challenge, expiresAt, serverTime: new Date().toISOString() };
 }
+// Consume a challenge previously issued at register / POST /challenge.
+// Single-use; the signed request carrying it proves private-key possession.
+async function consumeChallenge(device, challenge) {
+    const ok = await models_1.ConnectChallenge.findOneAndUpdate({ deviceId: device.deviceId, challengeHash: (0, exports.sha256Hex)(String(challenge || '')),
+        usedAt: null, expiresAt: { $gt: new Date() } }, { $set: { usedAt: new Date() } }, { returnDocument: 'after' });
+    if (!ok)
+        throw (0, exports.connectErr)(401, 'CHALLENGE_INVALID', 'Challenge is wrong, expired or already used');
+    return { ok: true, deviceId: device.deviceId, challengeVerified: true,
+        serverTime: new Date().toISOString() };
+}
 async function recordHeartbeat(device, body) {
-    if (body?.challenge) {
-        const ok = await models_1.ConnectChallenge.findOneAndUpdate({ deviceId: device.deviceId, challengeHash: (0, exports.sha256Hex)(String(body.challenge)),
-            usedAt: null, expiresAt: { $gt: new Date() } }, { $set: { usedAt: new Date() } }, { returnDocument: 'after' });
-        if (!ok)
-            throw (0, exports.connectErr)(401, 'CHALLENGE_INVALID', 'Challenge is wrong, expired or already used');
-    }
+    if (body?.challenge)
+        await consumeChallenge(device, body.challenge);
     const health = {};
     for (const k of ['batteryPercent', 'notificationAccessEnabled', 'pendingEvidenceCount', 'networkType', 'osVersion'])
         if (body?.[k] !== undefined)
             health[k] = body[k];
+    // Android heartbeat aliases: {pendingCount,paused,listenerConnected}.
+    if (health.pendingEvidenceCount === undefined && body?.pendingCount !== undefined)
+        health.pendingEvidenceCount = body.pendingCount;
+    if (health.notificationAccessEnabled === undefined && body?.listenerConnected !== undefined)
+        health.notificationAccessEnabled = body.listenerConnected;
+    if (body?.paused !== undefined)
+        health.paused = body.paused;
     device.health = { ...(device.health || {}), ...health, reportedAt: new Date() };
     if (body?.appVersion)
         device.appVersion = String(body.appVersion).slice(0, 40);
@@ -342,14 +433,18 @@ async function raiseAdminAlert(obs, caseDoc) {
 // recorded as DUPLICATE_EVIDENCE and never double-matches. NEVER marks paid:
 // any markPaid/paymentStatus fields in the payload are ignored by design.
 async function ingestEvidence(input, device, opts = {}) {
-    const eventId = String(input?.eventId || '').trim();
+    const eventId = String(input?.eventId || input?.id || '').trim();
     if (!eventId || eventId.length > 200)
-        throw (0, exports.connectErr)(400, 'EVENT_ID_REQUIRED', 'eventId (stable per credit alert, ≤200 chars) is required');
-    const parsed = input?.rawText ? (0, connect_parser_1.parseEvidenceText)(String(input.rawText)) : {};
+        throw (0, exports.connectErr)(400, 'EVENT_ID_REQUIRED', 'eventId (Android: id; stable per credit alert, ≤200 chars) is required');
+    // Android sends notification {title,body} instead of rawText.
+    const rawText = input?.rawText ? String(input.rawText)
+        : [input?.title, input?.body].filter(Boolean).join('\n') || undefined;
+    const parsed = rawText ? (0, connect_parser_1.parseEvidenceText)(rawText) : {};
     const amountPaise = input?.amountPaise != null ? Number(input.amountPaise) : parsed.amountPaise;
     if (!Number.isInteger(amountPaise) || amountPaise <= 0)
-        throw (0, exports.connectErr)(400, 'AMOUNT_REQUIRED', 'amountPaise must be a positive integer (or rawText must carry the amount)');
-    const observedAt = input?.observedAt ? new Date(input.observedAt) : new Date();
+        throw (0, exports.connectErr)(400, 'AMOUNT_REQUIRED', 'amountPaise must be a positive integer (or rawText/title+body must carry the amount)');
+    const observedRaw = input?.observedAt ?? input?.postedAt ?? input?.capturedAt;
+    const observedAt = observedRaw ? new Date(observedRaw) : new Date();
     if (isNaN(observedAt.getTime()))
         throw (0, exports.connectErr)(400, 'INVALID_OBSERVED_AT', 'observedAt must be an ISO date or epoch ms');
     const receivingAccountId = String(input?.receivingAccountId || device?.receivingAccountId || exports.DEFAULT_RECEIVING_ACCOUNT_ID)
@@ -359,6 +454,9 @@ async function ingestEvidence(input, device, opts = {}) {
     const reference = normRef(input?.reference || parsed.reference);
     const receivingAccount = input?.receivingAccount
         ? String(input.receivingAccount).trim().toLowerCase() : undefined;
+    const source = input?.source || input?.sourceApp || undefined;
+    const classification = input?.classification
+        ? String(input.classification).trim().toUpperCase() : undefined;
     const payloadHash = (0, exports.sha256Hex)(JSON.stringify({
         eventId, amountPaise, receivingAccountId, receivingAccount, reference,
         observedAt: observedAt.toISOString(), deviceId: device?.deviceId || null
@@ -386,11 +484,17 @@ async function ingestEvidence(input, device, opts = {}) {
         matchedAttemptId = duplicateOf.matchedAttemptId;
         matchedBookingId = duplicateOf.matchedBookingId;
     }
+    else if (classification && classification !== 'INCOMING') {
+        // Android also enqueues REVERSAL alerts. Record for admin review, but a
+        // reversal/outgoing alert must never match a booking as a credit.
+        matchStatus = 'REVIEW_REQUIRED';
+        reasons = [`classification ${classification} is not an incoming credit; not matched`];
+    }
     else {
         const candidates = await buildCandidates({ amountPaise: amountPaise, observedAt });
         const accountForMatch = receivingAccount || receivingAccountId;
         const result = (0, payment_matching_1.matchObserverEvidence)({ amountPaise: amountPaise, receivingAccount: accountForMatch,
-            utr: reference, observedAt, source: input?.source }, candidates);
+            utr: reference, observedAt, source }, candidates);
         matchStatus = result.matchStatus;
         reasons = result.reasons;
         const byId = new Map(candidates.map(c => [c.id, c]));
@@ -423,14 +527,14 @@ async function ingestEvidence(input, device, opts = {}) {
     let obs;
     try {
         obs = await models_1.PaymentObservation.create({
-            eventId, deviceId: device?.deviceId, source: input?.source || (device ? 'notification' : 'statement'),
+            eventId, deviceId: device?.deviceId, source: source || (device ? 'notification' : 'statement'),
             receivingAccountId, receivingAccount, amountPaise, currency: 'INR', reference,
-            payerName: input?.payerName || parsed.payerName,
+            payerName: input?.payerName || input?.senderName || parsed.payerName,
             payerVpa: input?.payerVpa || parsed.payerVpa,
             observedAt, receivedAt: new Date(),
             appPackage: input?.appPackage ? String(input.appPackage).slice(0, 120) : undefined,
-            rawText: input?.rawText ? String(input.rawText).slice(0, 1000) : undefined,
-            rawTextHash: input?.rawText ? (0, exports.sha256Hex)(String(input.rawText)) : undefined,
+            rawText: rawText ? rawText.slice(0, 1000) : undefined,
+            rawTextHash: rawText ? (0, exports.sha256Hex)(rawText) : undefined,
             payloadHash, matchStatus, matchedAttemptId, matchedBookingId,
             candidateAttemptIds, candidateBookingIds, reasons,
             duplicateOf: duplicateOf?._id, statementRecordId: opts.statementRecordId

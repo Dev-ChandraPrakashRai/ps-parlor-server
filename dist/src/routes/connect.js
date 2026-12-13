@@ -83,14 +83,22 @@ exports.__resetRateLimits = __resetRateLimits;
 const tooMany = (res) => res.status(429).json({ error: 'RATE_LIMITED', message: 'Too many requests; slow down and retry' });
 // ── device router ───────────────────────────────────────────────────────────
 exports.connectDevice = (0, express_1.Router)();
+// Device responses use the standard {data:...} envelope AND mirror the same
+// fields at top level: the first Navi Connect APK read deviceId/accepted
+// from the top level, so an already-installed copy keeps pairing/syncing
+// against this backend without an update. New clients read data.*.
+const okDevice = (res, d, status = 200) => res.status(status).json({ data: d, ...d });
 exports.connectDevice.post('/register', async (req, res) => {
     try {
         if (!rateLimit(`register:${req.ip}`, 10))
             return tooMany(res);
         const device = await (0, connect_service_1.registerDevice)(req.body || {});
-        ok(res, {
+        // Android answers this challenge with a signed POST /challenge (or
+        // heartbeat) to prove it holds the private key it just registered.
+        const { challenge, expiresAt: challengeExpiresAt } = await (0, connect_service_1.issueChallenge)(device);
+        okDevice(res, {
             deviceId: device.deviceId, receivingAccountId: device.receivingAccountId,
-            scopes: device.scopes, status: device.status,
+            scopes: device.scopes, status: device.status, challenge, challengeExpiresAt,
             serverTime: new Date().toISOString(),
             signing: {
                 algorithm: 'ECDSA_P256_SHA256',
@@ -120,7 +128,11 @@ exports.connectDevice.post('/challenge', async (req, res) => {
         const device = await signed(req, res, 'heartbeat', 30);
         if (!device)
             return;
-        ok(res, await (0, connect_service_1.issueChallenge)(device));
+        // {challenge} answers a previously issued challenge (Android pairing);
+        // no challenge in body issues a fresh one (then answered via heartbeat).
+        if (req.body?.challenge)
+            return okDevice(res, await (0, connect_service_1.consumeChallenge)(device, req.body.challenge));
+        okDevice(res, await (0, connect_service_1.issueChallenge)(device));
     }
     catch (e) {
         fail(res, e);
@@ -132,7 +144,7 @@ exports.connectDevice.post('/heartbeat', async (req, res) => {
         if (!device)
             return;
         await (0, connect_service_1.recordHeartbeat)(device, req.body || {});
-        ok(res, { ok: true, deviceId: device.deviceId, status: device.status,
+        okDevice(res, { ok: true, deviceId: device.deviceId, status: device.status,
             receivingAccountId: device.receivingAccountId, scopes: device.scopes,
             serverTime: new Date().toISOString() });
     }
@@ -146,7 +158,7 @@ exports.connectDevice.post('/evidence', async (req, res) => {
         if (!device)
             return;
         const { observation, duplicate } = await (0, connect_service_1.ingestEvidence)(req.body || {}, device);
-        ok(res, { ...(0, connect_service_1.publicObservation)(observation), duplicate }, duplicate ? 200 : 201);
+        okDevice(res, { ...(0, connect_service_1.publicObservation)(observation), duplicate }, duplicate ? 200 : 201);
     }
     catch (e) {
         fail(res, e);
@@ -162,19 +174,26 @@ exports.connectDevice.post('/evidence/batch', async (req, res) => {
             throw (0, connect_service_1.connectErr)(400, 'INVALID_BATCH', 'events must be an array of 1-50 evidence events');
         const results = [];
         for (const ev of events) {
+            // Android events carry `id`; canonical events carry `eventId`.
+            const eventId = ev?.eventId || ev?.id || null;
             try {
                 const { observation, duplicate } = await (0, connect_service_1.ingestEvidence)(ev, device);
-                results.push({ eventId: ev?.eventId, ok: true, duplicate,
+                results.push({ eventId, id: eventId, ok: true, duplicate,
                     matchStatus: observation.matchStatus,
                     matchedBookingId: observation.matchedBookingId ? String(observation.matchedBookingId) : null,
                     matchedAttemptId: observation.matchedAttemptId ? String(observation.matchedAttemptId) : null });
             }
             catch (e) {
-                results.push({ eventId: ev?.eventId || null, ok: false,
+                results.push({ eventId, id: eventId, ok: false,
                     error: e?.code || 'SERVER_ERROR', message: e?.message });
             }
         }
-        ok(res, { results, accepted: results.filter(r => r.ok).length, total: results.length });
+        // Contract: accepted = ids the device may mark sent (Android reads this
+        // list); results keeps per-event detail. acceptedCount for count readers.
+        const accepted = results.filter(r => r.ok && r.eventId).map(r => r.eventId);
+        const rejected = results.filter(r => !r.ok && r.eventId).map(r => r.eventId);
+        okDevice(res, { results, accepted, acceptedIds: accepted, rejected,
+            acceptedCount: accepted.length, total: results.length });
     }
     catch (e) {
         fail(res, e);
