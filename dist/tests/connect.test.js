@@ -467,6 +467,31 @@ async function makeBookingAttempt(amountPaise = 48000, over = {}) {
         (0, vitest_1.expect)(batch.json.data.accepted).toEqual(['android-evt-legacy']);
         (0, vitest_1.expect)(batch.json.data.results[0].ok).toBe(true);
     });
+    (0, vitest_1.it)('v1.1.0 multi-app sourceApp stored + exposed, strict app sends no rawText', async () => {
+        const sign = { sign: androidDeviceId, signKey: androidKeys.privateKey };
+        const now = Date.now();
+        const batch = await req('POST', '/api/connect/evidence/batch', { ...sign, body: {
+                deviceId: androidDeviceId, events: [
+                    { id: 'android-evt-phonepe', sourceApp: 'phonepe', source: 'phonepe',
+                        appPackage: 'com.phonepe.app', classification: 'INCOMING', amountPaise: 7000,
+                        senderName: 'RAHUL', postedAt: now, observedAt: now },
+                    { id: 'android-evt-whatsapp', sourceApp: 'whatsapp', source: 'whatsapp',
+                        appPackage: 'com.whatsapp', classification: 'INCOMING', amountPaise: 7000,
+                        postedAt: now, observedAt: now }
+                ]
+            } });
+        (0, vitest_1.expect)(batch.status).toBe(200);
+        (0, vitest_1.expect)(batch.json.data.accepted).toEqual(['android-evt-phonepe', 'android-evt-whatsapp']);
+        const obs = await models_1.PaymentObservation.find({ eventId: { $in: ['android-evt-phonepe', 'android-evt-whatsapp'] } }).sort({ eventId: 1 });
+        (0, vitest_1.expect)(obs.map(o => o.sourceApp)).toEqual(['phonepe', 'whatsapp']);
+        (0, vitest_1.expect)(obs[1].rawText).toBeFalsy(); // WhatsApp chat text kabhi store nahi
+        const list = await req('GET', '/api/admin/connect/evidence', { admin: true });
+        (0, vitest_1.expect)(list.status).toBe(200);
+        const rows = list.json.data.evidence || list.json.data;
+        const wa = rows.find((r) => r.eventId === 'android-evt-whatsapp');
+        (0, vitest_1.expect)(wa.sourceApp).toBe('whatsapp');
+        (0, vitest_1.expect)(wa.appPackage).toBe('com.whatsapp');
+    });
 });
 (0, vitest_1.describe)('revoke', () => {
     (0, vitest_1.it)('revoked device gets 403 on signed requests', async () => {

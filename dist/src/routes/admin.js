@@ -1119,7 +1119,8 @@ exports.admin.post('/bookings/qr-activate', async (req, res, next) => {
 // booking_cancelled, session_activated, session_completed, session_ending
 // (checked_in ending within 5 min, IST today; stable id ending-{id}-{endMin}
 // so the client dedupes repeat polls). changeSeq = max event time (ms);
-// with no events it stays at the cursor so nothing is skipped.
+// empty poll me now-5s (buffer) — client isi ko cursor banata hai,
+// serverNow ko nahi (warna query-response beech ka event miss hota).
 exports.admin.get('/alerts', async (req, res, next) => {
     try {
         const sinceRaw = String(req.query.since || '').trim();
@@ -1174,7 +1175,12 @@ exports.admin.get('/alerts', async (req, res, next) => {
                 at: new Date(new Date(`${b.date}T${(0, time_1.toHHMM)(b.endMin)}:00+05:30`).getTime() - 5 * 60000),
                 title: 'Session khatam hone wala hai', text: `${b.code} · ${b.userId?.name || 'Customer'} · ${b.end} par khatam (${b.endMin - nowMin} min baaki)` })),
         ].sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
-        const changeSeq = events.length ? Math.max(...events.map(e => new Date(e.at).getTime())) : from.getTime();
+        // Empty poll: cursor ko now-5s tak badhao (5s buffer = query ke dauraan
+        // bana event agli poll me pakda jayega, aur window bina wajah purana
+        // nahi rehta). Events hon to max event time, kabhi cursor se peeche nahi.
+        const changeSeq = events.length
+            ? Math.max(from.getTime(), ...events.map(e => new Date(e.at).getTime()))
+            : Math.max(from.getTime(), Date.now() - 5000);
         ok(res, { events, pendingUpi, serverNow: new Date().toISOString(), changeSeq });
     }
     catch (e) {

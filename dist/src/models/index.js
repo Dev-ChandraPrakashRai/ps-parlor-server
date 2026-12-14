@@ -170,7 +170,8 @@ exports.ConnectChallenge = (0, mongoose_1.model)('ConnectChallenge', new mongoos
 exports.PaymentObservation = (0, mongoose_1.model)('PaymentObservation', new mongoose_1.Schema({
     eventId: { type: String, required: true, unique: true, index: true },
     deviceId: { type: String, index: true }, // null for statement imports
-    source: { type: String, default: 'notification' }, // notification|sms|email|statement|manual
+    source: { type: String, default: 'notification' }, // notification|sms|email|statement|manual OR app key (navi/paytm/phonepe/gpay/bhim/amazonpay/whatsapp)
+    sourceApp: String, // explicit payment-app key from observer v1.1.0+ (backward compatible)
     receivingAccountId: { type: String, default: 'navi', index: true },
     receivingAccount: String, // exact VPA/account credited, when known
     amountPaise: { type: Number, required: true, index: true },
