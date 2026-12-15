@@ -75,22 +75,24 @@ exports.admin.get('/stats', async (req, res, next) => {
     try {
         const from = String(req.query.from || todayStr()), to = String(req.query.to || todayStr());
         const dateQ = { date: { $gte: from, $lte: to } };
-        const totalBookings = await models_1.Booking.countDocuments(dateQ);
-        const byStatusRows = await models_1.Booking.aggregate([{ $match: dateQ }, { $group: { _id: '$status', count: { $sum: 1 } } }]);
+        const [totalBookings, byStatusRows, paidPays, pap, cancelled, activeStations, totalStations, walkIns, playerRows] = await Promise.all([
+            models_1.Booking.countDocuments(dateQ),
+            models_1.Booking.aggregate([{ $match: dateQ }, { $group: { _id: '$status', count: { $sum: 1 } } }]),
+            models_1.Payment.find({ status: 'paid', createdAt: { $gte: new Date(`${from}T00:00:00`), $lte: new Date(`${to}T23:59:59.999`) } }).select('amount').lean(),
+            models_1.Booking.find({ ...dateQ, paymentStatus: 'pay_at_parlor', status: { $in: ['confirmed', 'checked_in', 'completed'] } }).select('total').lean(),
+            models_1.Booking.find({ ...dateQ, status: 'cancelled' }).select('cancel.refundAmount').lean(),
+            models_1.GamingStation.countDocuments({ status: 'active', maintenance: false }),
+            models_1.GamingStation.countDocuments(),
+            models_1.Booking.countDocuments({ ...dateQ, source: 'walkin' }),
+            models_1.Booking.aggregate([{ $match: { ...dateQ, status: { $ne: 'cancelled' } } }, { $group: { _id: null, total: { $sum: { $ifNull: ['$playerCount', 1] } } } }]),
+        ]);
         const byStatus = {};
         for (const r of byStatusRows)
             byStatus[r._id] = r.count;
-        const paidPays = await models_1.Payment.find({ status: 'paid', createdAt: { $gte: new Date(`${from}T00:00:00`), $lte: new Date(`${to}T23:59:59.999`) } });
         const paidOnline = paidPays.reduce((s, p) => s + (p.amount || 0), 0);
-        const pap = await models_1.Booking.find({ ...dateQ, paymentStatus: 'pay_at_parlor', status: { $in: ['confirmed', 'checked_in', 'completed'] } });
         const payAtParlor = pap.reduce((s, b) => s + (b.total || 0), 0);
-        const cancelled = await models_1.Booking.find({ ...dateQ, status: 'cancelled' });
         const refunds = cancelled.reduce((s, b) => s + (b.cancel?.refundAmount || 0), 0);
         const revenue = paidOnline + payAtParlor;
-        const activeStations = await models_1.GamingStation.countDocuments({ status: 'active', maintenance: false });
-        const totalStations = await models_1.GamingStation.countDocuments();
-        const walkIns = await models_1.Booking.countDocuments({ ...dateQ, source: 'walkin' });
-        const playerRows = await models_1.Booking.aggregate([{ $match: { ...dateQ, status: { $ne: 'cancelled' } } }, { $group: { _id: null, total: { $sum: { $ifNull: ['$playerCount', 1] } } } }]);
         const totalPlayers = playerRows[0]?.total || 0;
         ok(res, { from, to, totalBookings, byStatus, revenue, paidOnline, payAtParlor, refunds, netRevenue: revenue - refunds, activeStations, totalStations, walkIns, totalPlayers });
     }
@@ -108,7 +110,10 @@ exports.admin.get('/bookings', async (req, res, next) => {
             q.date = req.query.date;
         if (req.query.source)
             q.source = req.query.source;
-        let rows = await popBooking(models_1.Booking.find(q).sort({ date: -1, startMin: -1, createdAt: -1 }));
+        if (req.query.paymentStatus)
+            q.paymentStatus = req.query.paymentStatus;
+        const limit = Math.min(1000, Math.max(1, +String(req.query.limit || 1000)));
+        let rows = await popBooking(models_1.Booking.find(q).sort({ date: -1, startMin: -1, createdAt: -1 }).limit(limit)).lean();
         const s = String(req.query.search || '').trim().toLowerCase();
         if (s)
             rows = rows.filter((b) => (b.code || '').toLowerCase().includes(s) || (b.userId?.name || '').toLowerCase().includes(s) || (b.userId?.phone || '').includes(s));
@@ -605,7 +610,7 @@ exports.admin.get('/payments', async (req, res, next) => {
             if (req.query.to)
                 q.createdAt.$lte = new Date(`${req.query.to}T23:59:59.999`);
         }
-        ok(res, await models_1.Payment.find(q).sort({ createdAt: -1 }).populate({ path: 'bookingId', select: 'code date start total' }).populate({ path: 'userId', select: 'name phone' }));
+        ok(res, await models_1.Payment.find(q).sort({ createdAt: -1 }).limit(Math.min(1000, Math.max(1, +String(req.query.limit || 1000)))).populate({ path: 'bookingId', select: 'code date start total' }).populate({ path: 'userId', select: 'name phone' }).lean());
     }
     catch (e) {
         next(e);
@@ -786,8 +791,8 @@ exports.admin.get('/occupancy', async (req, res, next) => {
         const now = istNow();
         const nowMin = now.getHours() * 60 + now.getMinutes();
         const isToday = date === istToday();
-        const stations = await models_1.GamingStation.find().populate('consoleTypeId').sort({ name: 1 });
-        const bookings = await popBooking(models_1.Booking.find({ date, status: { $in: ['confirmed', 'checked_in', 'pending'] } }).sort({ startMin: 1 }));
+        const stations = await models_1.GamingStation.find().populate('consoleTypeId').sort({ name: 1 }).lean();
+        const bookings = await popBooking(models_1.Booking.find({ date, status: { $in: ['confirmed', 'checked_in', 'pending'] } }).sort({ startMin: 1 })).lean();
         const out = stations.map((s) => {
             const mine = bookings.filter((b) => String(b.stationId?._id || b.stationId) === String(s._id));
             const active = mine.find((b) => b.status === 'checked_in');
@@ -1201,20 +1206,20 @@ exports.admin.get('/alerts', async (req, res, next) => {
         const from = parsed && !isNaN(parsed.getTime()) ? parsed : new Date(Date.now() - 60000);
         const today = (0, admin_booking_service_1.istTodayStr)(), nowMin = (0, admin_booking_service_1.istNowMinutes)();
         const [newBookings, claimed, pays, cancelled, activated, completed, endingSoon, upiPendingIds, reconAttempts, reconCount, connectAlerts] = await Promise.all([
-            popBooking(models_1.Booking.find({ createdAt: { $gt: from }, status: { $ne: 'cancelled' } }).sort({ createdAt: 1 }).limit(20)),
-            popBooking(models_1.Booking.find({ paymentClaimedAt: { $gt: from }, paymentStatus: 'upi_pending' }).sort({ paymentClaimedAt: 1 }).limit(20)),
-            models_1.Payment.find({ createdAt: { $gt: from }, status: 'paid', kind: 'collection' }).sort({ createdAt: 1 }).limit(20).populate({ path: 'bookingId', select: 'code' }),
-            popBooking(models_1.Booking.find({ 'cancel.at': { $gt: from }, status: 'cancelled' }).sort({ 'cancel.at': 1 }).limit(20)),
-            popBooking(models_1.Booking.find({ checkedInAt: { $gt: from } }).sort({ checkedInAt: 1 }).limit(20)),
-            popBooking(models_1.Booking.find({ actualEndAt: { $gt: from }, status: 'completed' }).sort({ actualEndAt: 1 }).limit(20)),
-            popBooking(models_1.Booking.find({ status: 'checked_in', date: today }).sort({ endMin: 1 }).limit(20)),
-            models_1.Booking.find({ paymentStatus: 'upi_pending', status: { $ne: 'cancelled' } }).select('_id'),
+            popBooking(models_1.Booking.find({ createdAt: { $gt: from }, status: { $ne: 'cancelled' } }).sort({ createdAt: 1 }).limit(20)).lean(),
+            popBooking(models_1.Booking.find({ paymentClaimedAt: { $gt: from }, paymentStatus: 'upi_pending' }).sort({ paymentClaimedAt: 1 }).limit(20)).lean(),
+            models_1.Payment.find({ createdAt: { $gt: from }, status: 'paid', kind: 'collection' }).sort({ createdAt: 1 }).limit(20).populate({ path: 'bookingId', select: 'code' }).lean(),
+            popBooking(models_1.Booking.find({ 'cancel.at': { $gt: from }, status: 'cancelled' }).sort({ 'cancel.at': 1 }).limit(20)).lean(),
+            popBooking(models_1.Booking.find({ checkedInAt: { $gt: from } }).sort({ checkedInAt: 1 }).limit(20)).lean(),
+            popBooking(models_1.Booking.find({ actualEndAt: { $gt: from }, status: 'completed' }).sort({ actualEndAt: 1 }).limit(20)).lean(),
+            popBooking(models_1.Booking.find({ status: 'checked_in', date: today }).sort({ endMin: 1 }).limit(20)).lean(),
+            models_1.Booking.find({ paymentStatus: 'upi_pending', status: { $ne: 'cancelled' } }).select('_id').lean(),
             // Late claims (paid after the 10-min window): booking is expired/failed,
             // so they surface via the attempt, not the booking claim fields.
-            models_1.PaymentAttempt.find({ status: 'reconciliation_required', claimedAt: { $gt: from } }).sort({ claimedAt: 1 }).limit(20),
-            models_1.PaymentAttempt.find({ status: 'reconciliation_required' }).select('bookingId'),
+            models_1.PaymentAttempt.find({ status: 'reconciliation_required', claimedAt: { $gt: from } }).sort({ claimedAt: 1 }).limit(20).lean(),
+            models_1.PaymentAttempt.find({ status: 'reconciliation_required' }).select('bookingId').lean(),
             // Durable Navi Connect evidence alerts (persisted, poll-gap proof).
-            models_1.AdminAlert.find({ createdAt: { $gt: from } }).sort({ createdAt: 1 }).limit(20),
+            models_1.AdminAlert.find({ createdAt: { $gt: from } }).sort({ createdAt: 1 }).limit(20).lean(),
         ]);
         const ev = (b, fields) => ({ bookingCode: b.code, bookingId: String(b._id), ...fields });
         const pendingUpi = upiPendingIds.length +

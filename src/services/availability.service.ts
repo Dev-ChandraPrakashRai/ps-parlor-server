@@ -35,7 +35,7 @@ export async function busyByStation(stationIds:string[],date:string):Promise<Map
  return out;
 }
 export async function slotsFor(parlorId:string,stationId:string,date:string){
- const [parlor,busyMap]:any[]=await Promise.all([Parlor.findById(parlorId),busyByStation([stationId],date)]);
+ const [parlor,busyMap]:any[]=await Promise.all([Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),busyByStation([stationId],date)]);
  if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
  const busy=busyMap.get(String(stationId))||[];
  return generateSlots(parlor.openTime,parlor.closeTime,parlor.slotMinutes)
@@ -48,8 +48,8 @@ export async function slotsFor(parlorId:string,stationId:string,date:string){
 export async function stationsAvailability(opts:{parlorId:string;date:string;ranges:{start:string;startMin:number;endMin:number}[];exp?:any;players?:number;wantedGames?:string[]}){
  const {parlorId,date,ranges,exp}=opts; const players=opts.players||1; const wantedGames=opts.wantedGames||[];
  const [parlor,sts]:any[]=await Promise.all([
-  Parlor.findById(parlorId),
-  GamingStation.find({parlorId,status:{$ne:'hidden'}}).populate('consoleTypeId'),
+  Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),
+  GamingStation.find({parlorId,status:{$ne:'hidden'}}).populate('consoleTypeId').lean(),
  ]);
  if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
  const busyMap=await busyByStation(sts.map((s:any)=>String(s._id)),date);
@@ -137,8 +137,8 @@ export async function expireHolds(io?:any){ const r=await BookingHold.updateMany
 export async function flexibleAvailability(opts:{parlorId:string;date:string;durationMin:number;exp?:any;players?:number;wantedGames?:string[];stationId?:string}){
  const {parlorId,date,durationMin,exp}=opts; const players=opts.players||1; const wantedGames=opts.wantedGames||[];
  const [parlor,stsAll]:any[]=await Promise.all([
-  Parlor.findById(parlorId),
-  GamingStation.find({parlorId,status:{$ne:'hidden'}}).populate('consoleTypeId'),
+  Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),
+  GamingStation.find({parlorId,status:{$ne:'hidden'}}).populate('consoleTypeId').lean(),
  ]);
  if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
  const sts=opts.stationId?stsAll.filter((s:any)=>String(s._id)===String(opts.stationId)):stsAll;

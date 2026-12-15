@@ -55,7 +55,7 @@ async function busyByStation(stationIds, date) {
     return out;
 }
 async function slotsFor(parlorId, stationId, date) {
-    const [parlor, busyMap] = await Promise.all([models_1.Parlor.findById(parlorId), busyByStation([stationId], date)]);
+    const [parlor, busyMap] = await Promise.all([models_1.Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(), busyByStation([stationId], date)]);
     if (!parlor)
         throw Object.assign(new Error('Parlor not found'), { status: 404 });
     const busy = busyMap.get(String(stationId)) || [];
@@ -71,8 +71,8 @@ async function stationsAvailability(opts) {
     const players = opts.players || 1;
     const wantedGames = opts.wantedGames || [];
     const [parlor, sts] = await Promise.all([
-        models_1.Parlor.findById(parlorId),
-        models_1.GamingStation.find({ parlorId, status: { $ne: 'hidden' } }).populate('consoleTypeId'),
+        models_1.Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),
+        models_1.GamingStation.find({ parlorId, status: { $ne: 'hidden' } }).populate('consoleTypeId').lean(),
     ]);
     if (!parlor)
         throw Object.assign(new Error('Parlor not found'), { status: 404 });
@@ -183,8 +183,8 @@ async function flexibleAvailability(opts) {
     const players = opts.players || 1;
     const wantedGames = opts.wantedGames || [];
     const [parlor, stsAll] = await Promise.all([
-        models_1.Parlor.findById(parlorId),
-        models_1.GamingStation.find({ parlorId, status: { $ne: 'hidden' } }).populate('consoleTypeId'),
+        models_1.Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),
+        models_1.GamingStation.find({ parlorId, status: { $ne: 'hidden' } }).populate('consoleTypeId').lean(),
     ]);
     if (!parlor)
         throw Object.assign(new Error('Parlor not found'), { status: 404 });

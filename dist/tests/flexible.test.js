@@ -59,7 +59,7 @@ const models_1 = require("../src/models");
         user = await models_1.User.create({ name: 'Walk Guest', phone: '9000000001', passwordHash: 'x' });
         date = new Date(Date.now() + 2 * 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     }, 60000);
-    (0, vitest_1.afterAll)(async () => { await mongoose_1.default.disconnect(); await mongod.stop(); });
+    (0, vitest_1.afterAll)(async () => { await mongoose_1.default.disconnect(); await mongod?.stop(); });
     (0, vitest_1.it)('16:37 walk-in 1h -> booked till 17:37, next 17:37 ok, overlap reject, price ₹120', async () => {
         const quote = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 1 });
         (0, vitest_1.expect)(quote.total).toBe(120);

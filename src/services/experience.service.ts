@@ -39,15 +39,28 @@ export function stationSupportsExperience(slugOrDbSlug:string,station:any,expDoc
 export async function listExperiences(withStationCounts=false){
  // withStationCounts=true is the admin variant: includes hidden rows so the
  // owner can restore them. Public list excludes hidden entirely.
- const [docs,stations]:any[]=await Promise.all([
-  GamingExperience.find({}),
-  withStationCounts?GamingStation.find({status:'active'}).populate('consoleTypeId'):Promise.resolve([]),
+ const [docs,stations,consoles,parlor]:any[]=await Promise.all([
+  GamingExperience.find({}).lean(),
+  withStationCounts?GamingStation.find({status:'active'}).populate('consoleTypeId').lean():Promise.resolve([]),
+  ConsoleType.find({}).select('slug pricePerHour').lean(),
+  Parlor.findOne().select('wheelRate gta6Rate').lean(),
  ]);
+ // Rates ek hi batch me (pehle har card ke liye alag sequential query thi).
+ const rateOf=(def:any)=>{
+  if(def.slug==='ps5'||def.slug==='ps4'){
+   const ct=consoles.find((c:any)=>c.slug===def.consoleSlug);
+   if(ct?.pricePerHour>0) return ct.pricePerHour;
+  }else{
+   const r=def.slug==='wheel'?parlor?.wheelRate:parlor?.gta6Rate;
+   if(r>0) return r;
+  }
+  return def.defaultRatePerHour;
+ };
  const byDbSlug=new Map(docs.map((d:any)=>[d.slug,d]));
  const out:any[]=[];
  for(const def of EXPERIENCE_DEFS){
   const doc:any=byDbSlug.get(def.dbSlug);
-  const ratePerHour=await ratePerHourFor(def.slug);
+  const ratePerHour=rateOf(def);
   const status=resolveExperienceStatus(doc,def);
   if(!withStationCounts&&status==='hidden') continue;
   const row:any={

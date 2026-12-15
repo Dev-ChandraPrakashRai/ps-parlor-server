@@ -236,3 +236,14 @@ exports.AdminAlert = (0, mongoose_1.model)('AdminAlert', new mongoose_1.Schema({
     readAt: Date,
 }, { timestamps: true }));
 exports.Booking.schema.index({ stationId: 1, scheduledStartAt: 1 });
+exports.Booking.schema.index({ date: 1, startMin: 1 });
+exports.Booking.schema.index({ stationId: 1, date: 1, startMin: 1, endMin: 1 });
+exports.Booking.schema.index({ paymentStatus: 1, paymentClaimedAt: -1 });
+exports.Booking.schema.index({ createdAt: -1 });
+exports.Booking.schema.index({ checkedInAt: -1 });
+exports.Booking.schema.index({ actualEndAt: -1 });
+exports.Booking.schema.index({ 'cancel.at': -1 });
+exports.Booking.schema.index({ userId: 1, createdAt: -1 });
+exports.Payment.schema.index({ createdAt: -1 });
+exports.Payment.schema.index({ status: 1, createdAt: -1 });
+exports.AdminAlert.schema.index({ createdAt: -1 });

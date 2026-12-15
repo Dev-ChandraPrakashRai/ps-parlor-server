@@ -59,20 +59,22 @@ const couponFields=(b:any,kind:string)=>({kind,code:(b.code?String(b.code).toUpp
 admin.get('/stats',async(req,res,next)=>{try{
   const from=String(req.query.from||todayStr()), to=String(req.query.to||todayStr());
   const dateQ={date:{$gte:from,$lte:to}};
-  const totalBookings=await Booking.countDocuments(dateQ);
-  const byStatusRows:any[]=await Booking.aggregate([{$match:dateQ},{$group:{_id:'$status',count:{$sum:1}}}]);
+  const [totalBookings,byStatusRows,paidPays,pap,cancelled,activeStations,totalStations,walkIns,playerRows]:any[]=await Promise.all([
+   Booking.countDocuments(dateQ),
+   Booking.aggregate([{$match:dateQ},{$group:{_id:'$status',count:{$sum:1}}}]),
+   Payment.find({status:'paid',createdAt:{$gte:new Date(`${from}T00:00:00`),$lte:new Date(`${to}T23:59:59.999`)}}).select('amount').lean(),
+   Booking.find({...dateQ,paymentStatus:'pay_at_parlor',status:{$in:['confirmed','checked_in','completed']}}).select('total').lean(),
+   Booking.find({...dateQ,status:'cancelled'}).select('cancel.refundAmount').lean(),
+   GamingStation.countDocuments({status:'active',maintenance:false}),
+   GamingStation.countDocuments(),
+   Booking.countDocuments({...dateQ,source:'walkin'}),
+   Booking.aggregate([{$match:{...dateQ,status:{$ne:'cancelled'}}},{$group:{_id:null,total:{$sum:{$ifNull:['$playerCount',1]}}}}]),
+  ]);
   const byStatus:any={}; for(const r of byStatusRows) byStatus[r._id]=r.count;
-  const paidPays:any[]=await Payment.find({status:'paid',createdAt:{$gte:new Date(`${from}T00:00:00`),$lte:new Date(`${to}T23:59:59.999`)}});
-  const paidOnline=paidPays.reduce((s,p:any)=>s+(p.amount||0),0);
-  const pap:any[]=await Booking.find({...dateQ,paymentStatus:'pay_at_parlor',status:{$in:['confirmed','checked_in','completed']}});
-  const payAtParlor=pap.reduce((s,b:any)=>s+(b.total||0),0);
-  const cancelled:any[]=await Booking.find({...dateQ,status:'cancelled'});
-  const refunds=cancelled.reduce((s,b:any)=>s+(b.cancel?.refundAmount||0),0);
+  const paidOnline=paidPays.reduce((s:number,p:any)=>s+(p.amount||0),0);
+  const payAtParlor=pap.reduce((s:number,b:any)=>s+(b.total||0),0);
+  const refunds=cancelled.reduce((s:number,b:any)=>s+(b.cancel?.refundAmount||0),0);
   const revenue=paidOnline+payAtParlor;
-  const activeStations=await GamingStation.countDocuments({status:'active',maintenance:false});
-  const totalStations=await GamingStation.countDocuments();
-  const walkIns=await Booking.countDocuments({...dateQ,source:'walkin'});
-  const playerRows:any[]=await Booking.aggregate([{$match:{...dateQ,status:{$ne:'cancelled'}}},{$group:{_id:null,total:{$sum:{$ifNull:['$playerCount',1]}}}}]);
   const totalPlayers=playerRows[0]?.total||0;
   ok(res,{from,to,totalBookings,byStatus,revenue,paidOnline,payAtParlor,refunds,netRevenue:revenue-refunds,activeStations,totalStations,walkIns,totalPlayers});
 }catch(e){next(e)}});
@@ -80,7 +82,9 @@ admin.get('/stats',async(req,res,next)=>{try{
 // ── bookings ────────────────────────────────────────────────────────────────
 admin.get('/bookings',async(req,res,next)=>{try{
   const q:any={}; if(req.query.status) q.status=req.query.status; if(req.query.date) q.date=req.query.date; if(req.query.source) q.source=req.query.source;
-  let rows:any[]=await popBooking(Booking.find(q).sort({date:-1,startMin:-1,createdAt:-1}));
+  if(req.query.paymentStatus) q.paymentStatus=req.query.paymentStatus;
+  const limit=Math.min(1000,Math.max(1,+String(req.query.limit||1000)));
+  let rows:any[]=await popBooking(Booking.find(q).sort({date:-1,startMin:-1,createdAt:-1}).limit(limit)).lean();
   const s=String(req.query.search||'').trim().toLowerCase();
   if(s) rows=rows.filter((b:any)=>(b.code||'').toLowerCase().includes(s)||(b.userId?.name||'').toLowerCase().includes(s)||(b.userId?.phone||'').includes(s));
   ok(res,rows);
@@ -307,7 +311,7 @@ couponRoutes('/offers','offer',{kind:'offer'});
 admin.get('/payments',async(req,res,next)=>{try{
   const q:any={}; if(req.query.status) q.status=req.query.status; if(req.query.method) q.method=req.query.method;
   if(req.query.from||req.query.to){ q.createdAt={}; if(req.query.from) q.createdAt.$gte=new Date(`${req.query.from}T00:00:00`); if(req.query.to) q.createdAt.$lte=new Date(`${req.query.to}T23:59:59.999`); }
-  ok(res,await Payment.find(q).sort({createdAt:-1}).populate({path:'bookingId',select:'code date start total'}).populate({path:'userId',select:'name phone'}));
+  ok(res,await Payment.find(q).sort({createdAt:-1}).limit(Math.min(1000,Math.max(1,+String(req.query.limit||1000)))).populate({path:'bookingId',select:'code date start total'}).populate({path:'userId',select:'name phone'}).lean());
 }catch(e){next(e)}});
 // Payment HISTORY delete (owner): sirf Payment entries delete hoti hain,
 // Booking records aur unka paymentStatus bilkul nahi chhedte.
@@ -409,8 +413,8 @@ function allowedActions(b:any){
 admin.get('/system/health',async(_req,res)=>ok(res,{status:'ok',databaseConnected:true,serverNow:new Date().toISOString(),istToday:istToday(),version:'admin-blueprint-1'}));
 admin.get('/occupancy',async(req,res,next)=>{try{
   const date=String(req.query.date||istToday()); const now=istNow(); const nowMin=now.getHours()*60+now.getMinutes(); const isToday=date===istToday();
-  const stations:any[]=await GamingStation.find().populate('consoleTypeId').sort({name:1});
-  const bookings:any[]=await popBooking(Booking.find({date,status:{$in:['confirmed','checked_in','pending']}}).sort({startMin:1}));
+  const stations:any[]=await GamingStation.find().populate('consoleTypeId').sort({name:1}).lean();
+  const bookings:any[]=await popBooking(Booking.find({date,status:{$in:['confirmed','checked_in','pending']}}).sort({startMin:1})).lean();
   const out=stations.map((s:any)=>{
     const mine=bookings.filter((b:any)=>String(b.stationId?._id||b.stationId)===String(s._id));
     const active=mine.find((b:any)=>b.status==='checked_in');
@@ -666,20 +670,20 @@ admin.get('/alerts',async(req,res,next)=>{try{
   const from=parsed&&!isNaN(parsed.getTime())?parsed:new Date(Date.now()-60000);
   const today=istTodayStr(), nowMin=istNowMinutes();
   const [newBookings,claimed,pays,cancelled,activated,completed,endingSoon,upiPendingIds,reconAttempts,reconCount,connectAlerts]=await Promise.all([
-    popBooking(Booking.find({createdAt:{$gt:from},status:{$ne:'cancelled'}}).sort({createdAt:1}).limit(20)),
-    popBooking(Booking.find({paymentClaimedAt:{$gt:from},paymentStatus:'upi_pending'}).sort({paymentClaimedAt:1}).limit(20)),
-    Payment.find({createdAt:{$gt:from},status:'paid',kind:'collection'}).sort({createdAt:1}).limit(20).populate({path:'bookingId',select:'code'}),
-    popBooking(Booking.find({'cancel.at':{$gt:from},status:'cancelled'}).sort({'cancel.at':1}).limit(20)),
-    popBooking(Booking.find({checkedInAt:{$gt:from}}).sort({checkedInAt:1}).limit(20)),
-    popBooking(Booking.find({actualEndAt:{$gt:from},status:'completed'}).sort({actualEndAt:1}).limit(20)),
-    popBooking(Booking.find({status:'checked_in',date:today}).sort({endMin:1}).limit(20)),
-    Booking.find({paymentStatus:'upi_pending',status:{$ne:'cancelled'}}).select('_id'),
+    popBooking(Booking.find({createdAt:{$gt:from},status:{$ne:'cancelled'}}).sort({createdAt:1}).limit(20)).lean(),
+    popBooking(Booking.find({paymentClaimedAt:{$gt:from},paymentStatus:'upi_pending'}).sort({paymentClaimedAt:1}).limit(20)).lean(),
+    Payment.find({createdAt:{$gt:from},status:'paid',kind:'collection'}).sort({createdAt:1}).limit(20).populate({path:'bookingId',select:'code'}).lean(),
+    popBooking(Booking.find({'cancel.at':{$gt:from},status:'cancelled'}).sort({'cancel.at':1}).limit(20)).lean(),
+    popBooking(Booking.find({checkedInAt:{$gt:from}}).sort({checkedInAt:1}).limit(20)).lean(),
+    popBooking(Booking.find({actualEndAt:{$gt:from},status:'completed'}).sort({actualEndAt:1}).limit(20)).lean(),
+    popBooking(Booking.find({status:'checked_in',date:today}).sort({endMin:1}).limit(20)).lean(),
+    Booking.find({paymentStatus:'upi_pending',status:{$ne:'cancelled'}}).select('_id').lean(),
     // Late claims (paid after the 10-min window): booking is expired/failed,
     // so they surface via the attempt, not the booking claim fields.
-    PaymentAttempt.find({status:'reconciliation_required',claimedAt:{$gt:from}}).sort({claimedAt:1}).limit(20),
-    PaymentAttempt.find({status:'reconciliation_required'}).select('bookingId'),
+    PaymentAttempt.find({status:'reconciliation_required',claimedAt:{$gt:from}}).sort({claimedAt:1}).limit(20).lean(),
+    PaymentAttempt.find({status:'reconciliation_required'}).select('bookingId').lean(),
     // Durable Navi Connect evidence alerts (persisted, poll-gap proof).
-    AdminAlert.find({createdAt:{$gt:from}}).sort({createdAt:1}).limit(20),
+    AdminAlert.find({createdAt:{$gt:from}}).sort({createdAt:1}).limit(20).lean(),
   ]);
   const ev=(b:any,fields:any)=>({bookingCode:b.code,bookingId:String(b._id),...fields});
   const pendingUpi=upiPendingIds.length+

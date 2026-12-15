@@ -239,3 +239,14 @@ export const AdminAlert=model('AdminAlert',new Schema({
 },{timestamps:true}));
 
 Booking.schema.index({stationId:1,scheduledStartAt:1});
+Booking.schema.index({date:1,startMin:1});
+Booking.schema.index({stationId:1,date:1,startMin:1,endMin:1});
+Booking.schema.index({paymentStatus:1,paymentClaimedAt:-1});
+Booking.schema.index({createdAt:-1});
+Booking.schema.index({checkedInAt:-1});
+Booking.schema.index({actualEndAt:-1});
+Booking.schema.index({'cancel.at':-1});
+Booking.schema.index({userId:1,createdAt:-1});
+Payment.schema.index({createdAt:-1});
+Payment.schema.index({status:1,createdAt:-1});
+AdminAlert.schema.index({createdAt:-1});

@@ -42,8 +42,8 @@ catch (e) {
 const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, age: u.age, phoneSet: !!u.phoneSet, avatar: u.avatar, role: u.role });
 const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 exports.api.get('/config/public', async (_req, res, next) => { try {
-    pub(res, 60);
-    const p = await models_1.Parlor.findOne();
+    pub(res, 15);
+    const p = await models_1.Parlor.findOne().select('upiId name').lean();
     ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
 }
 catch (e) {
@@ -150,7 +150,7 @@ catch (e) {
 } });
 exports.api.get('/parlors', async (_req, res, next) => { try {
     pub(res, 60);
-    ok(res, await models_1.Parlor.find({ status: 'active' }).lean());
+    ok(res, await models_1.Parlor.find({ status: 'active' }).select('-paymentConfig -walkinCode').lean());
 }
 catch (e) {
     next(e);
@@ -190,7 +190,7 @@ catch (e) {
     next(e);
 } });
 exports.api.get('/experiences', async (_req, res, next) => { try {
-    pub(res, 30);
+    pub(res, 10);
     ok(res, await (0, experience_service_1.listExperiences)());
 }
 catch (e) {
@@ -332,7 +332,7 @@ catch (e) {
     next(e);
 } });
 exports.api.get('/bookings', auth_1.requireAuth, async (req, res, next) => { try {
-    ok(res, await models_1.Booking.find({ userId: req.user.id }).sort({ createdAt: -1 }).populate('stationId parlorId gameIds consoleTypeId'));
+    ok(res, await models_1.Booking.find({ userId: req.user.id }).sort({ createdAt: -1 }).limit(100).populate('stationId parlorId gameIds consoleTypeId').lean());
 }
 catch (e) {
     next(e);
