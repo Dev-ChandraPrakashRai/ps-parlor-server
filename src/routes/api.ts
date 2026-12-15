@@ -1,5 +1,6 @@
 import {Router} from 'express'; import {hashPassword,verifyPassword} from '../utils/password'; import crypto from 'crypto'; import Razorpay from 'razorpay'; import QRCode from 'qrcode'; import {z} from 'zod';
-import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,Coupon,Notification,Otp,GamingExperience} from '../models';
+import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,Coupon,Notification,Otp,GamingExperience,AdminAlert} from '../models';
+import {sanitizeFeedback} from '../services/review.service';
 import {requireAuth,Authed} from '../middleware/auth'; import {accessToken,refreshToken,verifyRefresh} from '../utils/tokens'; import {env} from '../config/env';
 import {slotsFor,createHold,stationsAvailability,flexibleAvailability} from '../services/availability.service'; import {createBookingFromHold,validateCoupon,cancelBooking,reschedule,verifyRazorpaySignature,quoteBooking} from '../services/booking.service'; import {notify} from '../services/notification.service'; import {toMinutes} from '../utils/time'; import {listExperiences} from '../services/experience.service'; import {dbSlugFor,validatePlayerCount} from '../config/experiences';
 import {findOrCreateEmailUser,normalizeEmail} from '../services/google-user.service';
@@ -12,7 +13,22 @@ const reg=z.object({name:z.string().min(2),phone:z.string().regex(/^[6-9]\d{9}$/
 api.post('/auth/register',async(req,res,next)=>{try{ const b=reg.parse(req.body); if(await User.findOne({phone:b.phone})) return res.status(409).json({error:'PHONE_EXISTS'}); const u:any=await User.create({name:b.name,phone:b.phone,phoneSet:true,email:b.email?normalizeEmail(b.email):undefined,passwordHash:await hashPassword(b.password)}); ok(res,{user:safe(u),access:accessToken(u._id,u.role),refresh:refreshToken(u._id)});}catch(e){next(e)}});
 const safe=(u:any)=>({id:u._id,name:u.name,phone:u.phone,email:u.email,age:u.age,phoneSet:!!u.phoneSet,avatar:u.avatar,role:u.role});
 const authOut=(res:any,u:any)=>ok(res,{user:safe(u),access:accessToken(u._id,u.role),refresh:refreshToken(u._id)});
-api.get('/config/public',async(_req,res,next)=>{try{ pub(res,15); const p:any=await Parlor.findOne().select('upiId name').lean(); ok(res,{googleClientId:env.googleClientId||null,upiId:p?.upiId||null,parlorName:p?.name||'NOVYX',whatsappConfigured:!!(env.whatsappToken&&env.whatsappPhoneId),emailOtpConfigured:!!(env.smtpUser&&env.smtpPass),counterWalkinOnly:true}); }catch(e){next(e)}});
+api.get('/config/public',async(_req,res,next)=>{try{ pub(res,15); const p:any=await Parlor.findOne().select('upiId name reviewUrl').lean(); ok(res,{googleClientId:env.googleClientId||null,upiId:p?.upiId||null,parlorName:p?.name||'NOVYX',reviewUrl:p?.reviewUrl||'',whatsappConfigured:!!(env.whatsappToken&&env.whatsappPhoneId),emailOtpConfigured:!!(env.smtpUser&&env.smtpPass),counterWalkinOnly:true}); }catch(e){next(e)}});
+// Private feedback — Google review NAHI hai. /review page se optional form,
+// admin Alerts me saaf label ke sath jata hai. Review gating nahi: Google
+// review page har star par khulta hai, ye form usse bilkul alag hai.
+const feedbackHits=new Map<string,number[]>();
+api.post('/review/feedback',async(req,res,next)=>{try{
+  const ip=String((req as any).ip||req.socket?.remoteAddress||'unknown');
+  const now=Date.now(); const hits=(feedbackHits.get(ip)||[]).filter(t=>now-t<3600000);
+  if(hits.length>=10) return res.status(429).json({error:'TOO_MANY',message:'Bahut zyada feedback bhej diye — kuch der baad try karo'});
+  hits.push(now); feedbackHits.set(ip,hits);
+  const f=sanitizeFeedback(req.body||{});
+  await AdminAlert.create({type:'review_feedback',severity:f.stars<=2?'warning':'info',
+    title:`Private feedback (Google review nahi) — ${f.stars} star`,
+    body:[f.message||'(koi message nahi)',f.name?`Naam: ${f.name}`:'',f.phone?`Phone: ${f.phone}`:''].filter(Boolean).join('\n')});
+  ok(res,{sent:true});
+}catch(e){next(e)}});
 api.get('/config/walkin',async(req,res,next)=>{try{ const p:any=await Parlor.findOne().select('+walkinCode'); ok(res,{valid:isValidWalkinCode(p,String(req.query.code||''))}); }catch(e){next(e)}});
 api.post('/auth/email-otp/request',async(req,res,next)=>{try{ const email=normalizeEmail(z.string().email().parse(String(req.body.email||'').trim())); if(!env.smtpUser||!env.smtpPass) return res.status(503).json({error:'CONFIG_MISSING',message:'Email OTP is not configured on the server yet (needs a free Gmail App Password in SMTP_USER/SMTP_PASS). Use password login or Demo login to test.'}); const code=String(Math.floor(100000+Math.random()*900000)); await Otp.create({email,codeHash:await hashPassword(code),expiresAt:new Date(Date.now()+10*60000),purpose:'email-login'}); const nodemailer=require('nodemailer'); const t=nodemailer.createTransport({service:'gmail',auth:{user:env.smtpUser,pass:env.smtpPass}}); await t.sendMail({from:`"NOVYX" <${env.smtpUser}>`,to:email,subject:'Your NOVYX login OTP',text:`Your OTP is ${code}. It is valid for 10 minutes. Do not share it.`}); ok(res,{sent:true,expiresInSec:600}); }catch(e){next(e)}});
 api.post('/auth/email-otp/verify',async(req,res,next)=>{try{ const email=normalizeEmail(z.string().email().parse(String(req.body.email||'').trim())); const o:any=await Otp.findOne({email,purpose:'email-login'}).sort({createdAt:-1}); if(!o||o.expiresAt<new Date()||!(await verifyPassword(String(req.body.otp||''),o.codeHash))) return res.status(400).json({error:'OTP_INVALID',message:'OTP is wrong or expired'}); await Otp.deleteMany({email,purpose:'email-login'}); const u=await findOrCreateEmailUser(email,req.body.name,req.body.age?+req.body.age:undefined); authOut(res,u); }catch(e){next(e)}});

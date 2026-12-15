@@ -13,6 +13,7 @@ import {getVapidPublicKey} from '../services/push.service';
 import {mergePaymentConfig,resolveAdminPaymentTarget,verifyPayment,rejectPayment,reconcilePayment,syncAttemptVerified,syncAttemptRejected} from '../services/payment.service';
 import {publicGatewayConfig} from '../services/gateway.service';
 import {toMinutes,toHHMM} from '../utils/time';
+import {validateReviewUrl} from '../services/review.service';
 import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
 
 // ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
@@ -371,6 +372,9 @@ admin.put('/parlor',async(req,res,next)=>{try{
   const p:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc'); if(!p) return res.status(404).json({error:'NOT_FOUND'});
   const b=req.body||{};
   for(const k of ['name','description','phone','address','city','lat','lng','images','facilities','rules','openTime','closeTime','payAtParlor','upiId','upiName','cancellationPolicy','cancelFreeHours','bookingHorizonDays','slotMinutes','status']) if(b[k]!==undefined) p[k]=b[k];
+  // Google review link: khali = abhi nahi mila (/review page search button
+  // dikhayega); bhara ho to sahi https URL hona chahiye.
+  if(b.reviewUrl!==undefined) p.reviewUrl=validateReviewUrl(b.reviewUrl);
   if(b.openTime&&b.closeTime&&toMinutes(b.openTime)>=toMinutes(b.closeTime)) return res.status(400).json({error:'INVALID_HOURS',message:'openTime must be before closeTime'});
   // Payment engine config (PAYMENT-ENGINE.md): validated/merged in the
   // payment service; merchant_intent is gated on a verified merchant setup.

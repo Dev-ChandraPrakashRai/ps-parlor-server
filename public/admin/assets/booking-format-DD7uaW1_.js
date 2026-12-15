@@ -1,0 +1,1 @@
+import{x as e}from"./index-DGtjPsEZ.js";var t=e=>e?.userId?.name||e?.customerName||`Customer`,n=e=>e?.userId?.phone||``,r=e=>e?.stationId?.name||`Station`,i=t=>e(t?.gameIds).map(e=>e.title||e).filter(Boolean).join(`, `);export{r as i,n,i as r,t};

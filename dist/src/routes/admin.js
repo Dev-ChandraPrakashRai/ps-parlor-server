@@ -22,6 +22,7 @@ const push_service_1 = require("../services/push.service");
 const payment_service_1 = require("../services/payment.service");
 const gateway_service_1 = require("../services/gateway.service");
 const time_1 = require("../utils/time");
+const review_service_1 = require("../services/review.service");
 const adminAuth_1 = require("../middleware/adminAuth");
 // ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
 // One FIXED Admin ID + Password, embedded in backend code config
@@ -731,6 +732,10 @@ exports.admin.put('/parlor', async (req, res, next) => {
         for (const k of ['name', 'description', 'phone', 'address', 'city', 'lat', 'lng', 'images', 'facilities', 'rules', 'openTime', 'closeTime', 'payAtParlor', 'upiId', 'upiName', 'cancellationPolicy', 'cancelFreeHours', 'bookingHorizonDays', 'slotMinutes', 'status'])
             if (b[k] !== undefined)
                 p[k] = b[k];
+        // Google review link: khali = abhi nahi mila (/review page search button
+        // dikhayega); bhara ho to sahi https URL hona chahiye.
+        if (b.reviewUrl !== undefined)
+            p.reviewUrl = (0, review_service_1.validateReviewUrl)(b.reviewUrl);
         if (b.openTime && b.closeTime && (0, time_1.toMinutes)(b.openTime) >= (0, time_1.toMinutes)(b.closeTime))
             return res.status(400).json({ error: 'INVALID_HOURS', message: 'openTime must be before closeTime' });
         // Payment engine config (PAYMENT-ENGINE.md): validated/merged in the

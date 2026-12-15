@@ -11,6 +11,7 @@ const razorpay_1 = __importDefault(require("razorpay"));
 const qrcode_1 = __importDefault(require("qrcode"));
 const zod_1 = require("zod");
 const models_1 = require("../models");
+const review_service_1 = require("../services/review.service");
 const auth_1 = require("../middleware/auth");
 const tokens_1 = require("../utils/tokens");
 const env_1 = require("../config/env");
@@ -43,12 +44,35 @@ const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, 
 const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 exports.api.get('/config/public', async (_req, res, next) => { try {
     pub(res, 15);
-    const p = await models_1.Parlor.findOne().select('upiId name').lean();
-    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
+    const p = await models_1.Parlor.findOne().select('upiId name reviewUrl').lean();
+    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', reviewUrl: p?.reviewUrl || '', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
 }
 catch (e) {
     next(e);
 } });
+// Private feedback — Google review NAHI hai. /review page se optional form,
+// admin Alerts me saaf label ke sath jata hai. Review gating nahi: Google
+// review page har star par khulta hai, ye form usse bilkul alag hai.
+const feedbackHits = new Map();
+exports.api.post('/review/feedback', async (req, res, next) => {
+    try {
+        const ip = String(req.ip || req.socket?.remoteAddress || 'unknown');
+        const now = Date.now();
+        const hits = (feedbackHits.get(ip) || []).filter(t => now - t < 3600000);
+        if (hits.length >= 10)
+            return res.status(429).json({ error: 'TOO_MANY', message: 'Bahut zyada feedback bhej diye — kuch der baad try karo' });
+        hits.push(now);
+        feedbackHits.set(ip, hits);
+        const f = (0, review_service_1.sanitizeFeedback)(req.body || {});
+        await models_1.AdminAlert.create({ type: 'review_feedback', severity: f.stars <= 2 ? 'warning' : 'info',
+            title: `Private feedback (Google review nahi) — ${f.stars} star`,
+            body: [f.message || '(koi message nahi)', f.name ? `Naam: ${f.name}` : '', f.phone ? `Phone: ${f.phone}` : ''].filter(Boolean).join('\n') });
+        ok(res, { sent: true });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.api.get('/config/walkin', async (req, res, next) => { try {
     const p = await models_1.Parlor.findOne().select('+walkinCode');
     ok(res, { valid: (0, walkin_service_1.isValidWalkinCode)(p, String(req.query.code || '')) });
