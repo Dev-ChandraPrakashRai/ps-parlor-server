@@ -1,7 +1,7 @@
 import {Router} from 'express'; import {hashPassword,verifyPassword} from '../utils/password'; import crypto from 'crypto'; import Razorpay from 'razorpay'; import QRCode from 'qrcode'; import {z} from 'zod';
 import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,Coupon,Notification,Otp,GamingExperience} from '../models';
 import {requireAuth,Authed} from '../middleware/auth'; import {accessToken,refreshToken,verifyRefresh} from '../utils/tokens'; import {env} from '../config/env';
-import {slotsFor,createHold,stationsAvailability} from '../services/availability.service'; import {createBookingFromHold,validateCoupon,cancelBooking,reschedule,verifyRazorpaySignature,quoteBooking} from '../services/booking.service'; import {notify} from '../services/notification.service'; import {toMinutes} from '../utils/time'; import {listExperiences} from '../services/experience.service'; import {dbSlugFor,validatePlayerCount} from '../config/experiences';
+import {slotsFor,createHold,stationsAvailability,flexibleAvailability} from '../services/availability.service'; import {createBookingFromHold,validateCoupon,cancelBooking,reschedule,verifyRazorpaySignature,quoteBooking} from '../services/booking.service'; import {notify} from '../services/notification.service'; import {toMinutes} from '../utils/time'; import {listExperiences} from '../services/experience.service'; import {dbSlugFor,validatePlayerCount} from '../config/experiences';
 import {findOrCreateEmailUser,normalizeEmail} from '../services/google-user.service';
 import {isValidWalkinCode} from '../services/walkin.service';
 import {notifyAdminPush} from '../services/push.service'; import {paymentDetectedFor} from '../services/connect.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
@@ -55,15 +55,22 @@ api.get('/availability/day',requireAuth,async(req,res,next)=>{try{ const {starts
  const durMin=Math.max(1,Math.round((+duration||1)*60));
  const ranges=String(starts||'').split(',').filter(Boolean).map((start:string)=>({start,startMin:toMinutes(start),endMin:toMinutes(start)+durMin}));
  ok(res,await stationsAvailability({...await availabilityQuery(req.query),ranges}));}catch(e){next(e)}});
+api.get('/availability/flexible',requireAuth,async(req,res,next)=>{try{
+ const q:any=req.query; const durMin=[60,120,180].includes(+q.durationMinutes)?+q.durationMinutes:Math.round((+q.duration||1)*60);
+ ok(res,await flexibleAvailability({...await availabilityQuery(q),durationMin:durMin,stationId:q.stationId||undefined}));
+}catch(e){next(e)}});
 api.post('/availability/hold',requireAuth,async(req:Authed,res,next)=>{try{ const {stationId,date,start,end,experienceId,gameIds,couponCode}=req.body||{};
  let {experienceSlug}=req.body||{};
  const players=validatePlayerCount(req.body?.playerCount??1);
+ if(!/^\d{2}:\d{2}$/.test(String(start))||!/^\d{2}:\d{2}$/.test(String(end)))
+   return res.status(400).json({error:'INVALID_TIME',message:'Start time poore minute me chuno (jaise 17:37)'});
  const hours=(toMinutes(end)-toMinutes(start))/60;
+ if(![1,2,3].includes(hours)) return res.status(400).json({error:'INVALID_DURATION',message:'Duration sirf 1, 2 ya 3 ghante ho sakta hai'});
  // No experience chosen -> derive from the station's console (ps5/ps4) so
  // pricing is always per-person: rate x hours x playerCount - coupon.
  if(!experienceId&&!experienceSlug){ const st:any=await GamingStation.findById(stationId).populate('consoleTypeId'); experienceSlug=st?.consoleTypeId?.slug; }
  const quote=await quoteBooking(req.user!.id,{experienceId,experienceSlug,durationHours:hours,playerCount:players,couponCode});
- const hold=await createHold(req.user!.id,stationId,date,toMinutes(start),toMinutes(end),env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gameIds||[],quote,couponCode:quote?.couponCode||undefined});
+ const hold:any=await createHold(req.user!.id,stationId,date,toMinutes(start),toMinutes(end),env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gameIds||[],quote,couponCode:quote?.couponCode||undefined});
  (req as any).app.get('io')?.emit('hold:created',{stationId,date}); ok(res,{...hold.toObject(),quote});}catch(e){next(e)}});
 api.delete('/availability/hold/:id',requireAuth,async(req:Authed,res,next)=>{try{ await BookingHold.updateOne({_id:req.params.id,userId:req.user!.id},{$set:{status:'released'}}); ok(res,{released:true});}catch(e){next(e)}});
 api.post('/coupons/validate',requireAuth,async(req:Authed,res,next)=>{try{ ok(res,await validateCoupon(req.body.code,req.user!.id,req.body.subtotal)); }catch(e){next(e)}});

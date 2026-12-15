@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.withLock = withLock;
+exports.bufferMinutes = bufferMinutes;
 exports.isFree = isFree;
 exports.intervalFree = intervalFree;
 exports.busyByStation = busyByStation;
@@ -10,19 +11,27 @@ exports.resolveExperience = resolveExperience;
 exports.validateExperienceForStation = validateExperienceForStation;
 exports.createHold = createHold;
 exports.expireHolds = expireHolds;
+exports.flexibleAvailability = flexibleAvailability;
 const models_1 = require("../models");
 const time_1 = require("../utils/time");
 const experiences_1 = require("../config/experiences");
 const experience_service_1 = require("./experience.service");
+const flexible_service_1 = require("./flexible.service");
+const time_2 = require("../utils/time");
 // In-memory lock serialises hold creation per station+date in a single process; with Mongo replica-set the same check runs inside a transaction (see createHold). Both together prevent double-booking.
 const locks = new Map();
 function withLock(key, fn) { const prev = locks.get(key) || Promise.resolve(); const run = prev.then(fn, fn); locks.set(key, run.catch(() => { })); return run; }
+async function bufferMinutes() {
+    const p = await models_1.Parlor.findOne().select('turnaroundBufferMinutes').lean();
+    return Math.max(0, p?.turnaroundBufferMinutes || 0);
+}
 async function isFree(stationId, date, sMin, eMin, ignoreBookingId) {
+    const buf = await bufferMinutes();
     const bookings = await models_1.Booking.find({ stationId, date, status: { $in: ['confirmed', 'checked_in', 'pending'] }, ...(ignoreBookingId ? { _id: { $ne: ignoreBookingId } } : {}) });
-    if (bookings.some((b) => (0, time_1.overlaps)(sMin, eMin, b.startMin, b.endMin)))
+    if (bookings.some((b) => (0, time_1.overlaps)(sMin - buf, eMin + buf, b.startMin, b.endMin)))
         return false;
     const holds = await models_1.BookingHold.find({ stationId, date, status: 'active' });
-    return !holds.some((h) => !(0, time_1.holdExpired)(h.expiresAt) && (0, time_1.overlaps)(sMin, eMin, h.startMin, h.endMin));
+    return !holds.some((h) => !(0, time_1.holdExpired)(h.expiresAt) && (0, time_1.overlaps)(sMin - buf, eMin + buf, h.startMin, h.endMin));
 }
 function intervalFree(busy, sMin, eMin) {
     return !busy.some(b => (0, time_1.overlaps)(sMin, eMin, b.startMin, b.endMin));
@@ -36,11 +45,13 @@ async function busyByStation(stationIds, date) {
     if (!stationIds.length)
         return out;
     const [bookings, holds] = await Promise.all([
-        models_1.Booking.find({ stationId: { $in: stationIds }, date, status: { $in: ['confirmed', 'checked_in', 'pending'] } }).select('stationId startMin endMin').lean(),
+        models_1.Booking.find({ stationId: { $in: stationIds }, date, status: { $in: ['confirmed', 'checked_in', 'pending'] } }).select('stationId startMin endMin status').lean(),
         models_1.BookingHold.find({ stationId: { $in: stationIds }, date, status: 'active', expiresAt: { $gt: new Date() } }).select('stationId startMin endMin').lean(),
     ]);
-    for (const b of [...bookings, ...holds])
-        out.get(String(b.stationId))?.push({ startMin: b.startMin, endMin: b.endMin });
+    for (const b of bookings)
+        out.get(String(b.stationId))?.push({ startMin: b.startMin, endMin: b.endMin, kind: b.status === 'checked_in' ? 'active' : 'reserved', status: b.status });
+    for (const h of holds)
+        out.get(String(h.stationId))?.push({ startMin: h.startMin, endMin: h.endMin, kind: 'hold', status: 'hold' });
     return out;
 }
 async function slotsFor(parlorId, stationId, date) {
@@ -66,11 +77,10 @@ async function stationsAvailability(opts) {
     if (!parlor)
         throw Object.assign(new Error('Parlor not found'), { status: 404 });
     const busyMap = await busyByStation(sts.map((s) => String(s._id)), date);
-    const daySlots = (0, time_1.generateSlots)(parlor.openTime, parlor.closeTime, parlor.slotMinutes)
-        .map(s => ({ ...s, past: (0, time_1.isPastSlot)(date, s.start) }));
+    const nowIst = (0, flexible_service_1.istParts)();
+    const isToday = date === nowIst.date;
     const byStart = {};
     for (const r of ranges) {
-        const inRange = daySlots.filter(x => x.startMin >= r.startMin && x.endMin <= r.endMin);
         byStart[r.start] = sts.map((s) => {
             let compatible = true;
             if (exp) {
@@ -85,9 +95,12 @@ async function stationsAvailability(opts) {
                 }
             }
             const busy = busyMap.get(String(s._id)) || [];
-            const free = inRange.every(x => !x.past && intervalFree(busy, x.startMin, x.endMin));
+            const free = (!isToday || r.startMin > nowIst.minutes) && intervalFree(busy, r.startMin, r.endMin);
             const stStatus = s.maintenance || s.status === 'maintenance' ? 'maintenance' : s.status;
-            return { station: s, stationStatus: stStatus, available: compatible && free && stStatus === 'active', compatible };
+            const sug = (0, flexible_service_1.suggestedStarts)(busy, r.endMin - r.startMin, isToday ? nowIst.minutes : flexible_service_1.OPEN_MIN, (0, time_2.toMinutes)(parlor.openTime || '10:00'), (0, time_2.toMinutes)(parlor.closeTime || '23:00'));
+            return { station: s, stationStatus: stStatus, available: compatible && free && stStatus === 'active', compatible,
+                busy: busy.map(b => ({ ...b, start: (0, flexible_service_1.fmtMin)(b.startMin), end: (0, flexible_service_1.fmtMin)(b.endMin) })),
+                nextFreeAt: sug.earliestStartMin != null ? (0, flexible_service_1.fmtMin)(sug.earliestStartMin) : null, earliestStartMin: sug.earliestStartMin };
         });
     }
     return byStart;
@@ -140,18 +153,78 @@ async function createHold(userId, stationId, date, sMin, eMin, holdMinutes, opts
     // Physical station slot is the lock unit (never the experience), so two
     // experiences can never double-book the same station at the same time.
     return withLock(`${stationId}:${date}`, async () => {
+        const parlor = await models_1.Parlor.findOne().select('openTime closeTime').lean();
+        if (!opts.skipPastCheck)
+            (0, flexible_service_1.validateInterval)(date, sMin, eMin - sMin, new Date(), (0, time_2.toMinutes)(parlor?.openTime || '10:00'), (0, time_2.toMinutes)(parlor?.closeTime || '23:00'));
+        else if (eMin > (0, time_2.toMinutes)(parlor?.closeTime || '23:00'))
+            throw Object.assign(new Error('Session band hone ke time se pehle khatam hona chahiye — chhota duration chuno'), { status: 422, code: 'ENDS_AFTER_CLOSING' });
         if (!(await isFree(stationId, date, sMin, eMin)))
             throw Object.assign(new Error('Slot already reserved'), { status: 409, code: 'SLOT_TAKEN' });
         const exp = await resolveExperience(opts.experienceSlug || opts.experienceId);
         const playerCount = (0, experiences_1.validatePlayerCount)(opts.playerCount ?? 1);
         const st = await validateExperienceForStation(exp, stationId, playerCount, opts.gameIds || []);
         const q = opts.quote || {};
-        const hold = await models_1.BookingHold.create({ userId, stationId, parlorId: st.parlorId, date, startMin: sMin, endMin: eMin, expiresAt: new Date(Date.now() + holdMinutes * 60000),
+        const holdExpiry = new Date(Math.min(Date.now() + holdMinutes * 60000, Math.max(Date.now() + 120000, (0, flexible_service_1.istToUtc)(date, sMin).getTime())));
+        const hold = await models_1.BookingHold.create({ userId, stationId, parlorId: st.parlorId, date, startMin: sMin, endMin: eMin, expiresAt: holdExpiry,
+            scheduledStartAt: (0, flexible_service_1.istToUtc)(date, sMin), scheduledEndAt: (0, flexible_service_1.istToUtc)(date, eMin), durationMinutes: eMin - sMin, startMode: (opts.startMode === 'START_NOW' ? 'START_NOW' : 'SCHEDULED'),
             experienceId: exp?._id, experienceSlug: exp ? (0, experiences_1.publicSlugFor)(exp.slug) : undefined, experienceName: exp?.name, experienceNameSnapshot: exp?.name, playerCount, gameIds: opts.gameIds || [],
             pricePerHourPerPersonPaise: exp?.pricePerHourPerPersonPaise, durationHours: (eMin - sMin) / 60,
             subtotalPaise: q.subtotalPaise, discountPaise: q.discountPaise || 0, totalPaise: q.totalPaise, couponCode: opts.couponCode });
+        await models_1.GamingStation.updateOne({ _id: stationId }, { $inc: { schedulingVersion: 1 } });
         return hold;
     });
 }
 async function expireHolds(io) { const r = await models_1.BookingHold.updateMany({ status: 'active', expiresAt: { $lte: new Date() } }, { $set: { status: 'expired' } }); if (r.modifiedCount && io)
     io.emit('hold:expired', { count: r.modifiedCount }); return r.modifiedCount; }
+// Flexible V2: per-station busy intervals, free gaps, suggested whole-minute
+// starts (15-min marks + exact gap boundaries like 17:37) for a duration.
+async function flexibleAvailability(opts) {
+    const { parlorId, date, durationMin, exp } = opts;
+    const players = opts.players || 1;
+    const wantedGames = opts.wantedGames || [];
+    const [parlor, stsAll] = await Promise.all([
+        models_1.Parlor.findById(parlorId),
+        models_1.GamingStation.find({ parlorId, status: { $ne: 'hidden' } }).populate('consoleTypeId'),
+    ]);
+    if (!parlor)
+        throw Object.assign(new Error('Parlor not found'), { status: 404 });
+    const sts = opts.stationId ? stsAll.filter((s) => String(s._id) === String(opts.stationId)) : stsAll;
+    const busyMap = await busyByStation(sts.map((s) => String(s._id)), date);
+    const nowIst = (0, flexible_service_1.istParts)();
+    const isToday = date === nowIst.date;
+    const openMin = (0, time_2.toMinutes)(parlor.openTime || '10:00'), closeMin = (0, time_2.toMinutes)(parlor.closeTime || '23:00');
+    const floor = isToday ? Math.max(openMin, nowIst.minutes) : openMin;
+    const stations = sts.map((s) => {
+        let compatible = true;
+        if (exp) {
+            if (!(0, experience_service_1.stationSupportsExperience)(exp.slug, s, exp))
+                compatible = false;
+            if (players > Math.min(exp.maxPlayers || 4, s.capacity || 4))
+                compatible = false;
+            if (wantedGames.length && (exp.compatibleGameIds || []).length) {
+                const okIds = new Set((exp.compatibleGameIds || []).map(String));
+                if (wantedGames.some(id => !okIds.has(id)))
+                    compatible = false;
+            }
+        }
+        const busy = (busyMap.get(String(s._id)) || []).sort((a, b) => a.startMin - b.startMin);
+        const stStatus = s.maintenance || s.status === 'maintenance' ? 'maintenance' : s.status;
+        const sug = (0, flexible_service_1.suggestedStarts)(busy, durationMin, floor, openMin, closeMin);
+        const activeNow = busy.find(b => isToday && b.startMin <= nowIst.minutes && nowIst.minutes < b.endMin);
+        const nextBusy = busy.find(b => b.startMin > (isToday ? nowIst.minutes : openMin));
+        const freeForMin = activeNow ? 0 : Math.max(0, Math.floor((nextBusy ? nextBusy.startMin : closeMin) - (isToday ? nowIst.minutes : openMin)));
+        return { station: s, stationStatus: stStatus, compatible,
+            availableNow: compatible && stStatus === 'active' && !activeNow && freeForMin >= durationMin,
+            busy: busy.map(b => ({ ...b, start: (0, flexible_service_1.fmtMin)(b.startMin), end: (0, flexible_service_1.fmtMin)(b.endMin) })),
+            gaps: sug.gaps.map(g => ({ ...g, start: (0, flexible_service_1.fmtMin)(g.startMin), end: (0, flexible_service_1.fmtMin)(g.endMin) })),
+            earliestStartMin: sug.earliestStartMin, earliestStart: sug.earliestStartMin != null ? (0, flexible_service_1.fmtMin)(sug.earliestStartMin) : null,
+            suggestedStarts: sug.suggested, freeForMinutes: freeForMin,
+            freeAt: activeNow ? (0, flexible_service_1.fmtMin)(activeNow.endMin) : null,
+            nextReservationAt: nextBusy ? (0, flexible_service_1.fmtMin)(nextBusy.startMin) : null };
+    });
+    const eligible = stations.filter((x) => x.compatible && x.stationStatus === 'active' && x.earliestStartMin != null)
+        .sort((a, b) => a.earliestStartMin - b.earliestStartMin);
+    return { date, timezone: 'Asia/Kolkata', serverNow: new Date().toISOString(), durationMinutes: durationMin,
+        openTime: parlor.openTime, closeTime: parlor.closeTime, stations,
+        earliest: eligible.length ? { stationId: String(eligible[0].station._id), startMin: eligible[0].earliestStartMin, start: eligible[0].earliestStart } : null };
+}

@@ -3,6 +3,8 @@ import {Booking,BookingHold,Payment} from '../models';
 import {withLock} from './availability.service';
 import {overlaps,toHHMM} from '../utils/time';
 import {notify} from './notification.service';
+import {istParts,istToUtc,fmtMin,CLOSE_MIN} from './flexible.service';
+import {GamingStation} from '../models';
 import {syncAttemptVerified} from './payment.service';
 
 // Admin counter operations (Admin Blueprint): mark-paid-and-activate,
@@ -106,7 +108,7 @@ export async function markPaidAndActivate(id:string,opts:{method?:string;amount?
       if(ref) b.paymentReference=ref;
       b.extraDue=0;
     }
-    if(activatedNow){ b.status='checked_in'; b.checkedInAt=new Date(); }
+    if(activatedNow){ b.status='checked_in'; b.checkedInAt=new Date(); b.actualStartAt=b.actualStartAt||new Date(); }
     b.version=(b.version||1)+1;
     await b.save(); // single save: paid + activated together
 
@@ -155,7 +157,7 @@ export async function activateBooking(id:string){
       throw err(422,'PAYMENT_PENDING',`Payment status ${b.paymentStatus} hai — activate nahi ho sakta`,String(b._id));
     if(b.status!=='confirmed'&&b.status!=='pending')
       throw err(422,'CANNOT_ACTIVATE',`${b.status} booking activate nahi ho sakti`,String(b._id));
-    b.status='checked_in'; b.checkedInAt=new Date(); b.version=(b.version||1)+1; await b.save();
+    b.status='checked_in'; b.checkedInAt=new Date(); b.actualStartAt=b.actualStartAt||new Date(); b.version=(b.version||1)+1; await b.save();
     await notify(String(b.userId),'checkin','Slot activated',`Your slot for booking ${b.code} is now active till ${b.end}`,String(b._id)).catch(()=>{});
     return {booking:b,activated:true,alreadyActive:false,paymentDue:due>0,amountDue:due,message:'Slot active ho gaya'};
   });
@@ -177,8 +179,8 @@ export async function extendBooking(id:string,extraHoursRaw:any){
     if(!['checked_in','confirmed'].includes(b.status))
       throw err(422,'CANNOT_EXTEND',`${b.status} booking extend nahi ho sakti`,String(b._id));
     const oldEndMin=b.endMin, newEndMin=oldEndMin+extraHours*60;
-    if(newEndMin>24*60)
-      throw err(422,'BEYOND_MIDNIGHT','Session aadhi raat ke baad extend nahi ho sakta',String(b._id));
+    if(newEndMin>CLOSE_MIN)
+      throw err(422,'ENDS_AFTER_CLOSING',`Extend nahi ho sakta — parlor ${fmtMin(CLOSE_MIN)} baje band hota hai`,String(b._id));
 
     const others:any[]=await Booking.find({
       stationId:b.stationId,date:b.date,_id:{$ne:b._id},
@@ -204,7 +206,8 @@ export async function extendBooking(id:string,extraHoursRaw:any){
     if(b.totalPaise!=null) b.totalPaise+=extraCharge*100;
     if(b.subtotal!=null) b.subtotal+=extraCharge;
     if(b.subtotalPaise!=null) b.subtotalPaise+=extraCharge*100;
-    b.extensions=[...(b.extensions||[]),{extraHours,extraCharge,at:new Date()}];
+    b.scheduledEndAt=istToUtc(b.date,newEndMin); b.durationMinutes=(b.durationMinutes||oldEndMin-b.startMin)+extraHours*60;
+    b.extensions=[...(b.extensions||[]),{extraHours,extraCharge,at:new Date(),originalEndMin:oldEndMin,newEndMin,minutes:extraHours*60,actor:'admin'}];
     if(wasPaid&&extraCharge>0){
       // Already-paid session: the extra is due at the counter. Flipping to
       // pay_at_parlor keeps complete/collect guards honest; extraDue tracks
@@ -219,5 +222,27 @@ export async function extendBooking(id:string,extraHoursRaw:any){
       String(b._id)).catch(()=>{});
     return {booking:b,extraCharge,extraDue:paymentDueOf(b),paymentDue:paymentDueOf(b)>0,
       message:`Session ${extraHours} ghanta badh gaya — naya end ${b.end}`};
+  });
+}
+
+// POST /bookings/:id/end-early — record actual end, release remaining time
+// immediately (effective endMin shrinks), no automatic refund. Idempotent.
+export async function endEarly(id:string){
+  const first:any=await findBookingDoc(id);
+  if(!first) throw err(404,'NOT_FOUND','Booking nahi mili');
+  return withLock(`${first.stationId}:${first.date}`,async()=>{
+    const b:any=await Booking.findById(first._id);
+    if(b.status==='completed') return {booking:b,alreadyCompleted:true,message:'Session pehle hi complete hai'};
+    if(!['checked_in','confirmed'].includes(b.status))
+      throw err(422,'CANNOT_END_EARLY',`${b.status} booking end nahi ho sakti`,String(b._id));
+    const now=new Date(); const ist=istParts(now);
+    b.status='completed'; b.actualEndAt=now; b.releasedAt=now;
+    if(b.date===ist.date&&ist.minutes<b.endMin){
+      b.endMin=Math.max(b.startMin,ist.minutes); b.end=fmtMin(b.endMin);
+    }
+    b.version=(b.version||1)+1; await b.save();
+    await GamingStation.updateOne({_id:b.stationId},{$inc:{schedulingVersion:1}});
+    await notify(String(b.userId),'booking','Session complete',`Booking ${b.code} session khatam ho gaya. Dhanyavaad!`,String(b._id)).catch(()=>{});
+    return {booking:b,alreadyCompleted:false,message:'Session end ho gaya — station ab khaali hai'};
   });
 }

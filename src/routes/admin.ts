@@ -1,13 +1,14 @@
 import {Router} from 'express'; import {hashPassword} from '../utils/password'; import crypto from 'crypto'; import {Types} from 'mongoose';
 import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,PaymentAttempt,Coupon,GamingExperience,Notification,PushSubscription,AdminAlert} from '../models';
 import {env} from '../config/env';
-import {createHold,resolveExperience} from '../services/availability.service';
+import {createHold,resolveExperience,flexibleAvailability,busyByStation} from '../services/availability.service';
+import {istParts,fmtMin} from '../services/flexible.service';
 import {createBookingFromHold,cancelBooking,reschedule,quoteBooking} from '../services/booking.service';
 import {listExperiences,ratePerHourFor} from '../services/experience.service';
 import {dbSlugFor,defFor,validatePlayerCount,isValidExperienceStatus} from '../config/experiences';
 import {notify} from '../services/notification.service';
 import {ensureWalkinCode,generateWalkinCode} from '../services/walkin.service';
-import {markPaidAndActivate,activateBooking,extendBooking,istTodayStr,istNowMinutes} from '../services/admin-booking.service';
+import {markPaidAndActivate,activateBooking,extendBooking,endEarly,istTodayStr,istNowMinutes} from '../services/admin-booking.service';
 import {getVapidPublicKey} from '../services/push.service';
 import {mergePaymentConfig,resolveAdminPaymentTarget,verifyPayment,rejectPayment,reconcilePayment,syncAttemptVerified,syncAttemptRejected} from '../services/payment.service';
 import {publicGatewayConfig} from '../services/gateway.service';
@@ -93,7 +94,7 @@ admin.post('/bookings/:id/check-in',async(req,res,next)=>{try{
   if(req.body?.token&&req.body.token!==b.qrToken) return res.status(400).json({error:'TOKEN_MISMATCH',valid:false,message:'QR token does not match this booking'});
   if(b.status==='checked_in') return res.status(400).json({error:'ALREADY_CHECKED_IN',valid:false});
   if(b.status!=='confirmed') return res.status(400).json({error:'CANNOT_CHECK_IN',valid:false,message:`Cannot check in a ${b.status} booking`});
-  b.status='checked_in'; b.checkedInAt=new Date(); b.version=(b.version||1)+1; await b.save();
+  b.status='checked_in'; b.checkedInAt=new Date(); b.actualStartAt=b.actualStartAt||new Date(); b.version=(b.version||1)+1; await b.save();
   await notify(String(b.userId),'checkin','Checked in',`You are checked in for booking ${b.code}`,String(b._id));
   ok(res,await bookingDetail(req.params.id));
 }catch(e){next(e)}});
@@ -124,7 +125,7 @@ admin.post('/bookings/:id/complete',async(req,res,next)=>{try{
   const b:any=await findBookingDoc(req.params.id); if(!b) return res.status(404).json({error:'NOT_FOUND'});
   if(!['checked_in','confirmed'].includes(b.status)) return res.status(400).json({error:'CANNOT_COMPLETE',message:`Cannot complete a ${b.status} booking`});
   if(b.paymentStatus!=='paid'&&b.paymentStatus!=='pay_at_parlor') return res.status(422).json({error:'UNPAID_BOOKING',message:'Collect payment before completing this booking'});
-  b.status='completed'; b.actualEndAt=new Date(); b.version=(b.version||1)+1; await b.save(); ok(res,await bookingDetail(req.params.id));
+  b.status='completed'; b.actualEndAt=new Date(); b.releasedAt=new Date(); b.version=(b.version||1)+1; await b.save(); ok(res,await bookingDetail(req.params.id));
 }catch(e){next(e)}});
 
 // Counter one-tap ops (logic + payment-due model in admin-booking.service):
@@ -154,30 +155,58 @@ admin.post('/bookings/:id/activate',async(req,res,next)=>
   bookingOp(res,next,()=>activateBooking(req.params.id)));
 admin.post('/bookings/:id/extend',async(req,res,next)=>
   bookingOp(res,next,()=>extendBooking(req.params.id,req.body?.extraHours)));
+admin.post('/bookings/:id/end-early',async(req,res,next)=>
+  bookingOp(res,next,()=>endEarly(req.params.id)));
 
 // ── walk-in booking ─────────────────────────────────────────────────────────
 // Find-or-create the customer by phone, then run the exact customer flow
 // (createHold → createBookingFromHold) so availability, locking, pricing
 // and coupon rules are identical — no duplicated booking logic.
 admin.post('/walkin-bookings',async(req,res,next)=>{try{
-  const {name,phone,email,stationId,date,start,startMin,end,endMin,durationHours,gameIds,games,couponCode,paymentMethod,paymentStatus,experienceId}=req.body||{};
-  let {experienceSlug}=req.body||{};
+  const {name,phone,email,stationId,gameIds,games,couponCode,paymentMethod,paymentStatus,experienceId,startNow,idempotencyKey}=req.body||{};
+  let {experienceSlug,date,start,startMin,end,endMin,durationHours}=req.body||{};
   const players=validatePlayerCount(req.body?.playerCount??1);
-  if(!name||!phone||!stationId||!date||(start==null&&startMin==null)) return res.status(400).json({error:'MISSING_FIELDS',message:'name, phone, stationId, date and start are required'});
-  const digits=String(phone).replace(/\D/g,''); const norm=digits.length>10?digits.slice(-10):digits;
-  let user:any=await User.findOne({phone:norm});
-  if(!user) user=await User.create({name,phone:norm,email:email||undefined,passwordHash:await hashPassword(crypto.randomBytes(16).toString('hex')),role:'customer'});
+  if(!stationId) return res.status(400).json({error:'MISSING_FIELDS',message:'stationId required hai'});
+  if(idempotencyKey){ const existing:any=await Booking.findOne({idempotencyKey}); if(existing) return ok(res,await bookingDetail(String(existing._id))); }
+  // Start Now: exact server-confirmed IST instant (seconds included).
+  const nowIst=istParts();
+  if(startNow){ date=nowIst.date; startMin=nowIst.minutes; start=fmtMin(startMin); }
+  if(!date||(start==null&&startMin==null)) return res.status(400).json({error:'MISSING_FIELDS',message:'date and start are required (ya startNow:true bhejo)'});
+  if(!startNow&&(!name||!phone)) return res.status(400).json({error:'MISSING_FIELDS',message:'name aur phone required hai'});
+  // Guest walk-in: name/phone optional, shared guest account.
+  const digits=String(phone||'').replace(/\D/g,''); const norm=digits.length>10?digits.slice(-10):digits;
+  let user:any=norm?await User.findOne({phone:norm}):null;
+  if(!user) user=await User.create({name:name||'Walk-in Guest',phone:norm||'9000000000',phoneSet:!!norm,email:email||undefined,passwordHash:await hashPassword(crypto.randomBytes(16).toString('hex')),role:'customer'}).catch(async()=>User.findOne({phone:'9000000000'}));
   const sMin=startMin!=null?+startMin:toMinutes(String(start));
-  const eMin=endMin!=null?+endMin:(end?toMinutes(String(end)):sMin+(+durationHours||1)*60);
+  const durH=+durationHours||1;
+  if(![1,2,3].includes(durH)) return res.status(400).json({error:'INVALID_DURATION',message:'Duration sirf 1, 2 ya 3 ghante'});
+  const eMin=endMin!=null?+endMin:(end&&!startNow?toMinutes(String(end)):sMin+durH*60);
   let gIds=gameIds;
   if(!gIds&&Array.isArray(games)&&games.length){ const gs:any[]=await Game.find({title:{$in:games}}); gIds=gs.map(g=>String(g._id)); }
   if(!experienceId&&!experienceSlug){ const st:any=await GamingStation.findById(stationId).populate('consoleTypeId'); experienceSlug=st?.consoleTypeId?.slug; }
   const quote=await quoteBooking(String(user._id),{experienceId,experienceSlug,durationHours:(eMin-sMin)/60,playerCount:players,couponCode:couponCode||undefined});
-  const hold:any=await createHold(String(user._id),stationId,date,sMin,eMin,env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gIds||[],quote,couponCode:quote.couponCode||undefined});
+  let hold:any;
+  try{
+    hold=await createHold(String(user._id),stationId,date,sMin,eMin,env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gIds||[],quote,couponCode:quote.couponCode||undefined,startMode:startNow?'START_NOW':'SCHEDULED',skipPastCheck:!!startNow});
+  }catch(e:any){
+    if(e?.code==='SLOT_TAKEN'){
+      // Conflict: offer other stations that fit + this station's next free.
+      const parlor:any=await Parlor.findOne();
+      const flex=await flexibleAvailability({parlorId:String(parlor._id),date,durationMin:eMin-sMin,players}).catch(()=>null);
+      const alternatives=(flex?.stations||[]).filter((x:any)=>x.availableNow||x.earliestStartMin!=null)
+        .map((x:any)=>({stationId:String(x.station._id),name:x.station.name,availableNow:x.availableNow,earliestStart:x.earliestStart,freeForMinutes:x.freeForMinutes}));
+      return res.status(409).json({error:'SLOT_TAKEN',message:'Is station par is time booking hai — dusra station ya agla khaali time chuno',alternatives});
+    }
+    throw e;
+  }
   const payAt=paymentStatus==='pay_at_parlor'||paymentMethod==='Pay at Parlor';
-  const bk:any=await createBookingFromHold(String(user._id),String(hold._id),{gameIds:gIds,couponCode:couponCode||undefined,payAtParlor:payAt,adminWalkin:true});
+  const bk:any=await createBookingFromHold(String(user._id),String(hold._id),{gameIds:gIds,couponCode:couponCode||undefined,payAtParlor:payAt,adminWalkin:true,idempotencyKey:idempotencyKey||undefined});
   bk.source='walkin';
-  if(paymentStatus==='paid'){ bk.paymentStatus='paid'; bk.status='confirmed'; await Payment.create({bookingId:bk._id,userId:user._id,provider:'walkin',method:paymentMethod||'Cash',amount:bk.total,status:'paid'}); }
+  if(paymentStatus==='paid'||startNow){
+    if(paymentStatus==='paid'){ bk.paymentStatus='paid'; await Payment.create({bookingId:bk._id,userId:user._id,provider:'walkin',method:paymentMethod||'Cash',amount:bk.total,status:'paid',idempotencyKey:idempotencyKey?`walkin:${idempotencyKey}`:undefined}); }
+    if(startNow){ bk.status='checked_in'; bk.checkedInAt=new Date(); bk.actualStartAt=bk.scheduledStartAt||new Date(); }
+    else if(paymentStatus==='paid') bk.status='confirmed';
+  }
   await bk.save();
   await notify(String(user._id),'booking','Booking confirmed',`Walk-in booking ${bk.code} on ${bk.date} ${bk.start}`,String(bk._id));
   ok(res,await bookingDetail(String(bk._id)));
@@ -392,7 +421,12 @@ admin.get('/occupancy',async(req,res,next)=>{try{
     else if(active) state=(isToday&&nowMin>=active.endMin)?'overrun':'playing';
     else if(current) state='reserved';
     else if(next&&isToday&&next.startMin-nowMin<=15) state='arriving_soon';
-    return {station:s,state,activeBooking:active||null,currentBooking:current||null,nextBooking:next||null,acceptingBookings:s.status==='active'&&!s.maintenance};
+    const busyEnd=(active||current)?.endMin;
+    const freeForMinutes=isToday&&!active&&!current?Math.max(0,Math.floor((next?next.startMin:23*60)-nowMin)):0;
+    return {station:s,state,activeBooking:active||null,currentBooking:current||null,nextBooking:next||null,acceptingBookings:s.status==='active'&&!s.maintenance,
+      freeAt:busyEnd!=null?fmtMin(busyEnd):null,freeForMinutes,
+      canStartNow:freeForMinutes>=60,nextReservationAt:next?fmtMin(next.startMin):null,
+      serverNowMin:nowMin};
   });
   ok(res,{date,serverNow:new Date().toISOString(),stations:out});
 }catch(e){next(e)}});
@@ -405,15 +439,31 @@ admin.get('/availability',async(req,res,next)=>{try{
   const out=stations.map((s:any)=>{
     const slots=[];
     for(let m=open;m<close;m+=60){
-      const taken=bookings.some((b:any)=>String(b.stationId)===String(s._id)&&m<b.endMin&&b.startMin<m+60);
+      const hits=bookings.filter((b:any)=>String(b.stationId)===String(s._id)&&m<b.endMin&&b.startMin<m+60);
+      const bookedMinutes=hits.reduce((sum:number,b:any)=>sum+Math.max(0,Math.min(m+60,b.endMin)-Math.max(m,b.startMin)),0);
       let state='available';
       if(s.maintenance) state='maintenance'; else if(s.status!=='active') state='inactive';
-      else if(isToday&&m+60<=nowMin) state='past'; else if(taken) state='reserved';
-      slots.push({start:toHHMM(m),end:toHHMM(m+60),startMin:m,endMin:m+60,state});
+      else if(isToday&&m+60<=nowMin) state='past';
+      else if(bookedMinutes>=60) state='reserved'; else if(bookedMinutes>0) state='partial';
+      slots.push({start:toHHMM(m),end:toHHMM(m+60),startMin:m,endMin:m+60,state,
+        bookedMinutes:Math.round(bookedMinutes),freeMinutes:60-Math.round(bookedMinutes),
+        bookedTill:hits.length?fmtMin(Math.max(...hits.map((b:any)=>b.endMin))):null});
     }
-    return {stationId:String(s._id),name:s.name,console:s.consoleTypeId,pricePerHour:s.consoleTypeId?.pricePerHour,acceptingBookings:s.status==='active'&&!s.maintenance,slots};
+    const busy=bookings.filter((b:any)=>String(b.stationId)===String(s._id))
+      .map((b:any)=>({startMin:b.startMin,endMin:b.endMin,start:fmtMin(b.startMin),end:fmtMin(b.endMin),kind:b.status==='checked_in'?'active':'reserved',code:b.code}));
+    return {stationId:String(s._id),name:s.name,console:s.consoleTypeId,pricePerHour:s.consoleTypeId?.pricePerHour,acceptingBookings:s.status==='active'&&!s.maintenance,slots,busy};
   });
   ok(res,{date,timezone:'Asia/Kolkata',serverNow:new Date().toISOString(),stations:out});
+}catch(e){next(e)}});
+admin.get('/stations/timeline',async(req,res,next)=>{try{
+  const date=String(req.query.date||istToday());
+  const stations:any[]=await GamingStation.find().populate('consoleTypeId').sort({name:1});
+  const busyMap=await busyByStation(stations.map((x:any)=>String(x._id)),date);
+  const bookings:any[]=await popBooking(Booking.find({date,status:{$in:['confirmed','checked_in','pending']}}).sort({startMin:1}));
+  ok(res,{date,timezone:'Asia/Kolkata',serverNow:new Date().toISOString(),openTime:'10:00',closeTime:'23:00',
+    stations:stations.map((st:any)=>({station:st,
+      intervals:(busyMap.get(String(st._id))||[]).map(b=>({...b,start:fmtMin(b.startMin),end:fmtMin(b.endMin)})),
+      bookings:bookings.filter((b:any)=>String(b.stationId?._id||b.stationId)===String(st._id))}))});
 }catch(e){next(e)}});
 admin.get('/activity',async(_req,res,next)=>{try{
   const bs:any[]=await popBooking(Booking.find().sort({createdAt:-1}).limit(20));

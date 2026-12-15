@@ -272,12 +272,26 @@ exports.api.get('/availability/day', auth_1.requireAuth, async (req, res, next) 
         next(e);
     }
 });
+exports.api.get('/availability/flexible', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const q = req.query;
+        const durMin = [60, 120, 180].includes(+q.durationMinutes) ? +q.durationMinutes : Math.round((+q.duration || 1) * 60);
+        ok(res, await (0, availability_service_1.flexibleAvailability)({ ...await availabilityQuery(q), durationMin: durMin, stationId: q.stationId || undefined }));
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.api.post('/availability/hold', auth_1.requireAuth, async (req, res, next) => {
     try {
         const { stationId, date, start, end, experienceId, gameIds, couponCode } = req.body || {};
         let { experienceSlug } = req.body || {};
         const players = (0, experiences_1.validatePlayerCount)(req.body?.playerCount ?? 1);
+        if (!/^\d{2}:\d{2}$/.test(String(start)) || !/^\d{2}:\d{2}$/.test(String(end)))
+            return res.status(400).json({ error: 'INVALID_TIME', message: 'Start time poore minute me chuno (jaise 17:37)' });
         const hours = ((0, time_1.toMinutes)(end) - (0, time_1.toMinutes)(start)) / 60;
+        if (![1, 2, 3].includes(hours))
+            return res.status(400).json({ error: 'INVALID_DURATION', message: 'Duration sirf 1, 2 ya 3 ghante ho sakta hai' });
         // No experience chosen -> derive from the station's console (ps5/ps4) so
         // pricing is always per-person: rate x hours x playerCount - coupon.
         if (!experienceId && !experienceSlug) {
