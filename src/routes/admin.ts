@@ -357,11 +357,11 @@ function publicParlor(p:any){
   const o=p?.toObject?p.toObject():{...p};
   const pc={...(o.paymentConfig||{})};
   const gw=publicGatewayConfig(pc);
-  delete pc.gatewaySecretEnc; delete pc.gatewayKeyId;
+  delete pc.gatewaySecretEnc; delete pc.gatewayWebhookSecretEnc; delete pc.gatewayKeyId;
   o.paymentConfig={...pc,...gw};
   return o;
 }
-admin.get('/parlor',async(_req,res,next)=>{try{ const p:any=await Parlor.findOne().select('+walkinCode +paymentConfig.gatewaySecretEnc'); if(!p) return res.status(404).json({error:'NOT_FOUND'}); await ensureWalkinCode(p); ok(res,publicParlor(p)); }catch(e){next(e)}});
+admin.get('/parlor',async(_req,res,next)=>{try{ const p:any=await Parlor.findOne().select('+walkinCode +paymentConfig.gatewaySecretEnc +paymentConfig.gatewayWebhookSecretEnc'); if(!p) return res.status(404).json({error:'NOT_FOUND'}); await ensureWalkinCode(p); ok(res,publicParlor(p)); }catch(e){next(e)}});
 // Walk-in QR: regenerate invalidates the old printed QR/link immediately.
 admin.post('/parlor/walkin-code/regenerate',async(_req,res,next)=>{try{
   const p:any=await Parlor.findOne().select('+walkinCode'); if(!p) return res.status(404).json({error:'NOT_FOUND'});
@@ -369,7 +369,7 @@ admin.post('/parlor/walkin-code/regenerate',async(_req,res,next)=>{try{
   ok(res,{walkinCode:p.walkinCode,walkinLink:`${env.siteUrl.replace(/\/$/,'')}/book?walkin=${p.walkinCode}`});
 }catch(e){next(e)}});
 admin.put('/parlor',async(req,res,next)=>{try{
-  const p:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc'); if(!p) return res.status(404).json({error:'NOT_FOUND'});
+  const p:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc +paymentConfig.gatewayWebhookSecretEnc'); if(!p) return res.status(404).json({error:'NOT_FOUND'});
   const b=req.body||{};
   for(const k of ['name','description','phone','address','city','lat','lng','images','facilities','rules','openTime','closeTime','payAtParlor','upiId','upiName','cancellationPolicy','cancelFreeHours','bookingHorizonDays','slotMinutes','status']) if(b[k]!==undefined) p[k]=b[k];
   // Google review link: khali = abhi nahi mila (/review page search button

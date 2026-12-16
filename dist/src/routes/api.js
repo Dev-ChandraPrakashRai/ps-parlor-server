@@ -6,8 +6,6 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.api = void 0;
 const express_1 = require("express");
 const password_1 = require("../utils/password");
-const crypto_1 = __importDefault(require("crypto"));
-const razorpay_1 = __importDefault(require("razorpay"));
 const qrcode_1 = __importDefault(require("qrcode"));
 const zod_1 = require("zod");
 const models_1 = require("../models");
@@ -26,6 +24,7 @@ const walkin_service_1 = require("../services/walkin.service");
 const push_service_1 = require("../services/push.service");
 const connect_service_1 = require("../services/connect.service"); // admin PWA push, fire-and-forget, no phone/UTR in payload
 const payment_service_1 = require("../services/payment.service");
+const gateway_service_1 = require("../services/gateway.service");
 exports.api = (0, express_1.Router)();
 const ok = (res, d) => res.json({ data: d });
 const pub = (res, sec = 60) => res.set('Cache-Control', `public, max-age=${sec}, stale-while-revalidate=${sec * 5}`);
@@ -44,8 +43,9 @@ const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, 
 const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 exports.api.get('/config/public', async (_req, res, next) => { try {
     pub(res, 15);
-    const p = await models_1.Parlor.findOne().select('upiId name reviewUrl').lean();
-    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', reviewUrl: p?.reviewUrl || '', whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
+    const p = await models_1.Parlor.findOne().select('upiId name reviewUrl paymentConfig').lean();
+    const gw = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', reviewUrl: p?.reviewUrl || '', gateway: (0, gateway_service_1.publicRazorpay)(gw), whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
 }
 catch (e) {
     next(e);
@@ -405,43 +405,80 @@ exports.api.post('/bookings/:id/reschedule', auth_1.requireAuth, async (req, res
 catch (e) {
     next(e);
 } });
-exports.api.post('/payments/create-order', auth_1.requireAuth, async (req, res, next) => { try {
-    const b = await models_1.Booking.findOne({ _id: req.body.bookingId, userId: req.user.id });
-    if (!b)
-        return res.status(404).json({ error: 'NOT_FOUND' });
-    if (!env_1.env.razorpayId || !env_1.env.razorpaySecret)
-        return res.status(503).json({ error: 'CONFIG_MISSING', message: 'Razorpay keys not configured on server' });
-    const rz = new razorpay_1.default({ key_id: env_1.env.razorpayId, key_secret: env_1.env.razorpaySecret });
-    const order = await rz.orders.create({ amount: b.total * 100, currency: 'INR', receipt: b.code });
-    const pay = await models_1.Payment.create({ bookingId: b._id, userId: req.user.id, providerOrderId: order.id, amount: b.total, status: 'created' });
-    ok(res, { order, payment: pay, keyId: env_1.env.razorpayId });
-}
-catch (e) {
-    next(e);
-} });
-exports.api.post('/payments/verify', auth_1.requireAuth, async (req, res, next) => { try {
-    const { orderId, paymentId, signature, bookingId } = req.body;
-    if (!(0, booking_service_1.verifyRazorpaySignature)(orderId, paymentId, signature, env_1.env.razorpaySecret))
-        return res.status(400).json({ error: 'SIGNATURE_INVALID' });
-    const b = await models_1.Booking.findOne({ _id: bookingId, userId: req.user.id });
-    b.paymentStatus = 'paid';
-    b.status = 'confirmed';
-    await b.save();
-    await models_1.Payment.updateOne({ providerOrderId: orderId }, { $set: { providerPaymentId: paymentId, status: 'paid' } });
-    await (0, notification_service_1.notify)(req.user.id, 'payment', 'Payment successful', `Payment for booking ${b.code} confirmed`, String(b._id));
-    ok(res, b);
-}
-catch (e) {
-    next(e);
-} });
-exports.api.post('/payments/webhook', async (req, res) => { const sig = req.headers['x-razorpay-signature']; const exp = crypto_1.default.createHmac('sha256', env_1.env.razorpayWebhook).update(JSON.stringify(req.body)).digest('hex'); if (env_1.env.razorpayWebhook && sig !== exp)
-    return res.status(400).json({ error: 'WEBHOOK_INVALID' }); res.json({ received: true }); });
+// ── Razorpay checkout (keys admin config me encrypted; secret server-only) ──
+exports.api.post('/bookings/:id/razorpay-order', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        if (b.paymentStatus === 'paid')
+            return ok(res, { alreadyPaid: true, booking: (0, payment_service_1.bookingSummary)(b) });
+        const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+        const cfg = (0, gateway_service_1.razorpayConfig)(parlor);
+        if (!cfg)
+            return res.status(503).json({ error: 'GATEWAY_DISABLED', message: 'Razorpay band hai — QR se pay karo' });
+        const { attempt, expired } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
+        if (expired)
+            return res.status(410).json({ error: 'ATTEMPT_EXPIRED', message: 'Payment window khatam — dobara booking karo' });
+        if (!attempt.gatewayOrderId) {
+            const order = await (0, gateway_service_1.createRazorpayOrder)(cfg, { amountPaise: attempt.amountPaise, bookingCode: b.code, attemptId: String(attempt._id) });
+            attempt.paymentProvider = 'razorpay';
+            attempt.paymentMethod = 'RAZORPAY';
+            attempt.gatewayOrderId = order.id;
+            attempt.gatewayStatus = 'CREATED';
+            attempt.gatewayUpdatedAt = new Date();
+            await attempt.save();
+            if (!(await models_1.Payment.findOne({ providerOrderId: order.id })))
+                await models_1.Payment.create({ bookingId: b._id, userId: req.user.id, provider: 'razorpay', providerOrderId: order.id, amount: attempt.amountPaise / 100, status: 'created', method: 'Razorpay', kind: 'collection', channel: 'online', idempotencyKey: `razorpay-order:${order.id}` });
+        }
+        ok(res, { keyId: cfg.keyId, mode: cfg.mode, orderId: attempt.gatewayOrderId, amountPaise: attempt.amountPaise, currency: 'INR', booking: (0, payment_service_1.bookingSummary)(b) });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.api.post('/bookings/:id/razorpay-verify', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        if (b.paymentStatus === 'paid')
+            return ok(res, { alreadyPaid: true, booking: (0, payment_service_1.bookingSummary)(b) });
+        const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+        const cfg = (0, gateway_service_1.razorpayConfig)(parlor);
+        if (!cfg)
+            return res.status(503).json({ error: 'GATEWAY_DISABLED' });
+        const orderId = String(req.body?.razorpay_order_id || req.body?.orderId || '');
+        const paymentId = String(req.body?.razorpay_payment_id || req.body?.paymentId || '');
+        const signature = String(req.body?.razorpay_signature || req.body?.signature || '');
+        if (!(0, gateway_service_1.verifyRazorpayCheckout)(orderId, paymentId, signature, cfg.secret))
+            return res.status(400).json({ error: 'SIGNATURE_INVALID', message: 'Payment verify nahi hua — dobara pay mat karo, status check karo' });
+        const { attempt } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
+        if (!attempt || attempt.gatewayOrderId !== orderId)
+            return res.status(400).json({ error: 'ORDER_MISMATCH' });
+        const pay = await (0, gateway_service_1.fetchRazorpayPayment)(cfg, paymentId);
+        if (pay.order_id !== orderId || Math.round(pay.amount) !== Math.round(attempt.amountPaise) || !['captured', 'authorized'].includes(pay.status))
+            return res.status(422).json({ error: 'PAYMENT_NOT_CAPTURED', message: 'Payment abhi confirm nahi hua — dobara pay mat karo' });
+        attempt.gatewayPaymentId = paymentId;
+        attempt.gatewayStatus = 'PAID';
+        attempt.gatewayUpdatedAt = new Date();
+        attempt.transactionReference = paymentId;
+        await attempt.save();
+        await (0, payment_service_1.verifyPayment)(b, attempt, { verifiedBy: 'gateway:razorpay' });
+        await models_1.Payment.updateOne({ providerOrderId: orderId }, { $set: { providerPaymentId: paymentId, status: 'paid', transactionReference: paymentId, occurredAt: new Date() } });
+        (0, push_service_1.notifyAdminPush)({ title: 'Razorpay payment ho gaya', body: `${b.code} · ₹${b.total} · booking confirm`, url: '/admin/', tag: `rzp-${b._id}` });
+        ok(res, { paid: true, booking: (0, payment_service_1.bookingSummary)(b) });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 // ── UPI payment engine (manual QR + UTR claim; see PAYMENT-ENGINE.md) ──────
 // Personal recipient VPA => intent links unsupported (payer-app risk policy);
 // intentUri har mode me (app shortcuts); tr sirf verified merchant par.
 exports.api.get('/payments/upi-details', async (_req, res, next) => {
     try {
-        const p = await models_1.Parlor.findOne();
+        const p = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
         const cfg = (0, payment_service_1.resolvePaymentConfig)(p);
         if (!cfg.recipientVpa)
             return res.status(503).json({ error: 'CONFIG_MISSING', message: 'UPI ID is not set yet. Admin can set it in Admin > Settings.' });
@@ -449,7 +486,7 @@ exports.api.get('/payments/upi-details', async (_req, res, next) => {
             paymentMode: cfg.paymentMode, recipientVpa: cfg.recipientVpa, registeredName: cfg.registeredName,
             providerName: cfg.providerName, merchantIntentEnabled: cfg.merchantIntentEnabled,
             verifiedMerchantConfiguration: cfg.verifiedMerchantConfiguration, intentSupported: cfg.intentSupported,
-            merchantQrAsset: cfg.merchantQrAsset, staticQr: cfg.staticQr });
+            merchantQrAsset: cfg.merchantQrAsset, staticQr: cfg.staticQr, gateway: (0, gateway_service_1.publicRazorpay)(p) });
     }
     catch (e) {
         next(e);
@@ -460,7 +497,7 @@ exports.api.post('/bookings/:id/payment-attempt', auth_1.requireAuth, async (req
         const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
         if (!b)
             return res.status(404).json({ error: 'NOT_FOUND' });
-        const parlor = await models_1.Parlor.findOne();
+        const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
         const { attempt, config, expired } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
         if (expired)
             return res.status(410).json({ error: 'ATTEMPT_EXPIRED',
@@ -475,7 +512,7 @@ exports.api.post('/bookings/:id/payment-attempt', auth_1.requireAuth, async (req
         ok(res, { attempt, booking: (0, payment_service_1.bookingSummary)(b),
             payment: { ...config, amount: amountPaise / 100, amountPaise, qrUri,
                 intentUri: qrUri, // owner flow: app shortcuts har mode me; manual personal par tr nahi, QR safest
-                staticQr: config.staticQr, merchantQrAsset: config.merchantQrAsset },
+                staticQr: config.staticQr, merchantQrAsset: config.merchantQrAsset, gateway: (0, gateway_service_1.publicRazorpay)(parlor) },
             serverNow: new Date().toISOString() });
     }
     catch (e) {

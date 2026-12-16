@@ -59,3 +59,19 @@ describe('webhook signature verify (mock)',()=>{
     expect(verifyPaytmChecksum(params,sum,'dusrikey12345678')).toBe(false);
   });
 });
+
+import {verifyRazorpayCheckout,publicRazorpay} from '../src/services/gateway.service';
+describe('razorpay checkout',()=>{
+  it('checkout signature order|payment HMAC',()=>{
+    const sig=crypto.createHmac('sha256','sec').update('order_1|pay_1').digest('hex');
+    expect(verifyRazorpayCheckout('order_1','pay_1',sig,'sec')).toBe(true);
+    expect(verifyRazorpayCheckout('order_1','pay_2',sig,'sec')).toBe(false);
+  });
+  it('webhook secret encrypted merge, public me sirf flag',()=>{
+    const next=mergeGatewayConfig({},{gatewayProvider:'razorpay',gatewayKeyId:'rzp_test_x',gatewaySecret:'s3cret',gatewayWebhookSecret:'whsec123',gatewayEnabled:true},err);
+    expect(next.gatewayWebhookSecretEnc).not.toContain('whsec123');
+    const v=publicGatewayConfig(next); expect(v.gatewayHasWebhookSecret).toBe(true);
+    expect(JSON.stringify(v)).not.toContain('whsec123');
+    expect(publicRazorpay({paymentConfig:next})).toMatchObject({enabled:true,mode:'test'});
+  });
+});

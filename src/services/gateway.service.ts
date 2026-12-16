@@ -41,6 +41,7 @@ export function publicGatewayConfig(cfg:any){
     gatewayMerchantId:c.gatewayMerchantId||'',
     gatewayKeyIdMasked:maskId(c.gatewayKeyId),
     gatewayHasSecret:!!c.gatewaySecretEnc,
+    gatewayHasWebhookSecret:!!c.gatewayWebhookSecretEnc,
   };
 }
 export function gatewayReady(cfg:any):boolean{
@@ -67,6 +68,10 @@ export function mergeGatewayConfig(next:any,input:any,err:(s:number,c:string,m:s
   if(input.gatewaySecret!==undefined&&String(input.gatewaySecret).trim()!==''){
     if(String(input.gatewaySecret).trim()==='CLEAR'){ next.gatewaySecretEnc=undefined; next.gatewayEnabled=false; }
     else next.gatewaySecretEnc=encryptGatewaySecret(String(input.gatewaySecret).trim());
+  }
+  if(input.gatewayWebhookSecret!==undefined&&String(input.gatewayWebhookSecret).trim()!==''){
+    if(String(input.gatewayWebhookSecret).trim()==='CLEAR') next.gatewayWebhookSecretEnc=undefined;
+    else next.gatewayWebhookSecretEnc=encryptGatewaySecret(String(input.gatewayWebhookSecret).trim());
   }
   if(input.gatewayEnabled!==undefined) next.gatewayEnabled=!!input.gatewayEnabled;
   next.gatewayProvider=next.gatewayProvider||'none';
@@ -121,4 +126,43 @@ export function verifyPaytmChecksum(params:Record<string,string>,checksum:string
     const expected=crypto.createHash('sha256').update(`${data}|${salt}`).digest('hex');
     return timingSafeEq(expected,hash);
   }catch{ return false; }
+}
+
+// ── Razorpay live helpers (server-side only) ────────────────────────────────
+export function razorpayConfig(parlor:any){
+  const cfg=parlor?.paymentConfig?.toObject?parlor.paymentConfig.toObject():(parlor?.paymentConfig||{});
+  if(cfg.gatewayProvider!=='razorpay'||!gatewayReady(cfg)) return null;
+  try{
+    return {keyId:String(cfg.gatewayKeyId||cfg.gatewayMerchantId||'').trim(),
+      secret:decryptGatewaySecret(cfg.gatewaySecretEnc),
+      mode:cfg.gatewayMode==='live'?'live':'test'};
+  }catch{ return null; }
+}
+export function publicRazorpay(parlor:any){
+  const c=razorpayConfig(parlor);
+  return c?{enabled:true,provider:'razorpay',mode:c.mode,keyId:c.keyId}
+          :{enabled:false,provider:'none',mode:'test',keyId:''};
+}
+const rzpAuth=(keyId:string,secret:string)=>'Basic '+Buffer.from(`${keyId}:${secret}`).toString('base64');
+export async function createRazorpayOrder(cfg:{keyId:string;secret:string},
+  opts:{amountPaise:number;bookingCode:string;attemptId:string}){
+  const r=await fetch('https://api.razorpay.com/v1/orders',{method:'POST',
+    headers:{Authorization:rzpAuth(cfg.keyId,cfg.secret),'Content-Type':'application/json'},
+    body:JSON.stringify(razorpayOrderPayload(opts))});
+  const data:any=await r.json().catch(()=>({}));
+  if(!r.ok||!data?.id) throw Object.assign(new Error(data?.error?.description||'Razorpay order create failed'),{status:502,code:'RAZORPAY_ORDER_FAILED'});
+  return data;
+}
+export async function fetchRazorpayPayment(cfg:{keyId:string;secret:string},paymentId:string){
+  const r=await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
+    {headers:{Authorization:rzpAuth(cfg.keyId,cfg.secret)}});
+  const data:any=await r.json().catch(()=>({}));
+  if(!r.ok||!data?.id) throw Object.assign(new Error('Razorpay payment fetch failed'),{status:502,code:'RAZORPAY_FETCH_FAILED'});
+  return data;
+}
+// Checkout handler signature: HMAC-SHA256(order_id|payment_id, keySecret)
+export function verifyRazorpayCheckout(orderId:string,paymentId:string,signature:string,secret:string):boolean{
+  if(!orderId||!paymentId||!signature||!secret) return false;
+  const expected=crypto.createHmac('sha256',secret).update(`${orderId}|${paymentId}`).digest('hex');
+  return timingSafeEq(expected,String(signature).trim().toLowerCase());
 }

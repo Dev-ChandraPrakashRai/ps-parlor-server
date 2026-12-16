@@ -695,12 +695,13 @@ function publicParlor(p) {
     const pc = { ...(o.paymentConfig || {}) };
     const gw = (0, gateway_service_1.publicGatewayConfig)(pc);
     delete pc.gatewaySecretEnc;
+    delete pc.gatewayWebhookSecretEnc;
     delete pc.gatewayKeyId;
     o.paymentConfig = { ...pc, ...gw };
     return o;
 }
 exports.admin.get('/parlor', async (_req, res, next) => { try {
-    const p = await models_1.Parlor.findOne().select('+walkinCode +paymentConfig.gatewaySecretEnc');
+    const p = await models_1.Parlor.findOne().select('+walkinCode +paymentConfig.gatewaySecretEnc +paymentConfig.gatewayWebhookSecretEnc');
     if (!p)
         return res.status(404).json({ error: 'NOT_FOUND' });
     await (0, walkin_service_1.ensureWalkinCode)(p);
@@ -725,7 +726,7 @@ exports.admin.post('/parlor/walkin-code/regenerate', async (_req, res, next) => 
 });
 exports.admin.put('/parlor', async (req, res, next) => {
     try {
-        const p = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+        const p = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc +paymentConfig.gatewayWebhookSecretEnc');
         if (!p)
             return res.status(404).json({ error: 'NOT_FOUND' });
         const b = req.body || {};

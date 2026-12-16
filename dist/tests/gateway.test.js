@@ -59,3 +59,19 @@ const err = (s, c, m) => Object.assign(new Error(m), { status: s, code: c });
         (0, vitest_1.expect)((0, gateway_service_1.verifyPaytmChecksum)(params, sum, 'dusrikey12345678')).toBe(false);
     });
 });
+const gateway_service_2 = require("../src/services/gateway.service");
+(0, vitest_1.describe)('razorpay checkout', () => {
+    (0, vitest_1.it)('checkout signature order|payment HMAC', () => {
+        const sig = crypto_1.default.createHmac('sha256', 'sec').update('order_1|pay_1').digest('hex');
+        (0, vitest_1.expect)((0, gateway_service_2.verifyRazorpayCheckout)('order_1', 'pay_1', sig, 'sec')).toBe(true);
+        (0, vitest_1.expect)((0, gateway_service_2.verifyRazorpayCheckout)('order_1', 'pay_2', sig, 'sec')).toBe(false);
+    });
+    (0, vitest_1.it)('webhook secret encrypted merge, public me sirf flag', () => {
+        const next = (0, gateway_service_1.mergeGatewayConfig)({}, { gatewayProvider: 'razorpay', gatewayKeyId: 'rzp_test_x', gatewaySecret: 's3cret', gatewayWebhookSecret: 'whsec123', gatewayEnabled: true }, err);
+        (0, vitest_1.expect)(next.gatewayWebhookSecretEnc).not.toContain('whsec123');
+        const v = (0, gateway_service_1.publicGatewayConfig)(next);
+        (0, vitest_1.expect)(v.gatewayHasWebhookSecret).toBe(true);
+        (0, vitest_1.expect)(JSON.stringify(v)).not.toContain('whsec123');
+        (0, vitest_1.expect)((0, gateway_service_2.publicRazorpay)({ paymentConfig: next })).toMatchObject({ enabled: true, mode: 'test' });
+    });
+});

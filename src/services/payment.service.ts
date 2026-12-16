@@ -399,12 +399,12 @@ export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new 
 // ── admin verify / reject / refund / reconcile ──────────────────────────────
 // Payment ledger record, created exactly once per booking+reference.
 async function ensureCollectionRecord(booking:any,attempt:any){
-  const ref=attempt?.transactionReference||booking.paymentReference||undefined;
+  const ref=attempt?.transactionReference||attempt?.gatewayPaymentId||booking.paymentReference||undefined;
   const dedupe:any={bookingId:booking._id,kind:'collection',status:'paid'};
   if(ref) dedupe.transactionReference=ref;
   if(await Payment.findOne(dedupe)) return;
   await Payment.create({
-    bookingId:booking._id,userId:booking.userId,provider:'upi',method:'UPI',
+    bookingId:booking._id,userId:booking.userId,provider:attempt?.paymentProvider==='razorpay'?'razorpay':'upi',method:attempt?.paymentProvider==='razorpay'?'Razorpay':'UPI',providerOrderId:attempt?.gatewayOrderId,providerPaymentId:attempt?.gatewayPaymentId,
     kind:'collection',channel:booking.source==='walkin'?'counter':'online',
     transactionReference:ref,occurredAt:new Date(),
     amount:attempt?attempt.amountPaise/100:booking.total,status:'paid',
@@ -458,7 +458,7 @@ export async function verifyPayment(booking:any,attempt:any,
     await attempt.save();
   }
   const wasPaid=booking.paymentStatus==='paid';
-  booking.paymentStatus='paid';
+  booking.paymentStatus='paid'; if(attempt?.paymentProvider==='razorpay') booking.paymentMethod='razorpay';
   if(['pending','expired','payment_failed'].includes(booking.status)) booking.status='confirmed';
   if(attempt?.transactionReference&&!booking.paymentReference)
     booking.paymentReference=attempt.transactionReference;

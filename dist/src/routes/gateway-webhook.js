@@ -48,18 +48,18 @@ const payment_service_1 = require("../services/payment.service");
 // duplicate delivery idempotent ack. Raw body (app.ts me JSON parser se pehle).
 exports.gatewayWebhook = (0, express_1.Router)();
 async function loadGateway(provider) {
-    const p = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+    const p = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc +paymentConfig.gatewayWebhookSecretEnc');
     const cfg = p?.paymentConfig?.toObject ? p.paymentConfig.toObject() : (p?.paymentConfig || {});
     if (cfg.gatewayProvider !== provider || !(0, gateway_service_1.gatewayReady)(cfg))
         return null;
     try {
-        return { cfg, secret: (0, gateway_service_1.decryptGatewaySecret)(cfg.gatewaySecretEnc) };
+        return { cfg, secret: (0, gateway_service_1.decryptGatewaySecret)(cfg.gatewaySecretEnc), webhookSecret: cfg.gatewayWebhookSecretEnc ? (0, gateway_service_1.decryptGatewaySecret)(cfg.gatewayWebhookSecretEnc) : '' };
     }
     catch {
         return null;
     }
 }
-async function confirmByOrder(orderId, amountPaise, deliveryId, provider, event, raw) {
+async function confirmByOrder(orderId, amountPaise, deliveryId, provider, event, raw, paymentId = '') {
     const payloadHash = crypto_1.default.createHash('sha256').update(raw).digest('hex');
     const existing = await models_1.WebhookEvent.findOne({ deliveryId });
     if (existing) {
@@ -94,6 +94,14 @@ async function confirmByOrder(orderId, amountPaise, deliveryId, provider, event,
     }
     attempt.gatewayStatus = 'PAID';
     attempt.gatewayUpdatedAt = new Date();
+    if (paymentId) {
+        attempt.gatewayPaymentId = paymentId;
+        attempt.transactionReference = paymentId;
+    }
+    if (provider === 'razorpay') {
+        attempt.paymentProvider = 'razorpay';
+        attempt.paymentMethod = 'RAZORPAY';
+    }
     await attempt.save();
     await (0, payment_service_1.verifyPayment)(booking, attempt, { verifiedBy: `gateway:${provider}` });
     ev.status = 'processed';
@@ -112,7 +120,7 @@ exports.gatewayWebhook.post('/gateway/:provider', express_1.default.raw({ type: 
         const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from('');
         if (provider === 'razorpay') {
             const sig = String(req.headers['x-razorpay-signature'] || '');
-            if (!(0, gateway_service_1.verifyRazorpaySignature)(raw, sig, gw.secret))
+            if (!gw.webhookSecret || !(0, gateway_service_1.verifyRazorpaySignature)(raw, sig, gw.webhookSecret))
                 return res.status(401).json({ error: 'INVALID_SIGNATURE' });
             const body = JSON.parse(raw.toString('utf8') || '{}');
             const entity = body?.payload?.payment?.entity || {};
@@ -120,7 +128,7 @@ exports.gatewayWebhook.post('/gateway/:provider', express_1.default.raw({ type: 
             if (!['payment.captured', 'order.paid'].includes(event))
                 return res.json({ ok: true, ignored: true, event });
             const deliveryId = String(req.headers['x-razorpay-event-id'] || entity.id || crypto_1.default.createHash('sha256').update(raw).digest('hex'));
-            const r = await confirmByOrder(String(entity.order_id || ''), Number(entity.amount || 0), deliveryId, provider, event, raw);
+            const r = await confirmByOrder(String(entity.order_id || ''), Number(entity.amount || 0), deliveryId, provider, event, raw, String(entity.id || ''));
             return res.status(r.statusCode).json(r.body);
         }
         // Paytm: form-encoded ya JSON params + CHECKSUMHASH (merchant key se verify)

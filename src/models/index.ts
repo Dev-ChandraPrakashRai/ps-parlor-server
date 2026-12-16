@@ -24,6 +24,7 @@ const paymentConfigSchema=new Schema({
   gatewayMerchantId:String,
   gatewayKeyId:String,
   gatewaySecretEnc:{type:String,select:false},
+  gatewayWebhookSecretEnc:{type:String,select:false},
   updatedAt:Date,
 },{_id:false});
 export const Parlor=model('Parlor',new Schema({name:req,description:String,images:[String],address:req,city:String,lat:{type:Number,required:true},lng:{type:Number,required:true},phone:String,openTime:{type:String,default:'10:00'},closeTime:{type:String,default:'23:00'},facilities:[String],rules:[String],cancellationPolicy:{type:String,default:'Free cancellation up to 2 hours before start. 50% fee inside 2 hours.'},cancelFreeHours:{type:Number,default:2},payAtParlor:{type:Boolean,default:true},walkinCode:{type:String,select:false},upiId:String,upiName:String,reviewUrl:{type:String,default:''},paymentConfig:{type:paymentConfigSchema,default:()=>({})},wheelRate:{type:Number,default:150},gta6Rate:{type:Number,default:200},bookingHorizonDays:{type:Number,default:30},slotMinutes:{type:Number,default:60},turnaroundBufferMinutes:{type:Number,default:0},noShowGraceMinutes:{type:Number,default:15},status:{type:String,enum:['active','inactive','maintenance','hidden'],default:'active'},rating:{type:Number,default:4.8}},{timestamps:true}));
@@ -66,13 +67,13 @@ export const PaymentAttempt=model('PaymentAttempt',new Schema({
   verifiedBy:String,
   rejectionReason:String,
   // ── provider adapter layer (manual_upi default; youpi when enabled) ──
-  paymentProvider:{type:String,enum:['manual_upi','youpi'],default:'manual_upi'},
+  paymentProvider:{type:String,enum:['manual_upi','youpi','razorpay'],default:'manual_upi'},
   merchantId:{type:String,index:true,sparse:true},
   gatewayPaymentId:{type:String,unique:true,sparse:true,index:true},
   gatewayOrderId:{type:String,unique:true,sparse:true,index:true},
   gatewayCheckoutUrl:String,
   currency:{type:String,default:'INR'},
-  paymentMethod:{type:String,enum:['MANUAL_UPI','UPI','COD','CASH_COUNTER','CARD_COUNTER'],default:'MANUAL_UPI'},
+  paymentMethod:{type:String,enum:['MANUAL_UPI','UPI','COD','CASH_COUNTER','CARD_COUNTER','RAZORPAY'],default:'MANUAL_UPI'},
   gatewayStatus:String,
   gatewayUpdatedAt:Date,
   gatewayEvidence:{type:gatewayEvidenceSchema,default:undefined},
