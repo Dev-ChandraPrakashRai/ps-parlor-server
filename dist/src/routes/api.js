@@ -431,7 +431,9 @@ exports.api.post('/bookings/:id/razorpay-order', auth_1.requireAuth, async (req,
             if (!(await models_1.Payment.findOne({ providerOrderId: order.id })))
                 await models_1.Payment.create({ bookingId: b._id, userId: req.user.id, provider: 'razorpay', providerOrderId: order.id, amount: attempt.amountPaise / 100, status: 'created', method: 'Razorpay', kind: 'collection', channel: 'online', idempotencyKey: `razorpay-order:${order.id}` });
         }
-        ok(res, { keyId: cfg.keyId, mode: cfg.mode, orderId: attempt.gatewayOrderId, amountPaise: attempt.amountPaise, currency: 'INR', booking: (0, payment_service_1.bookingSummary)(b) });
+        const customer = await models_1.User.findById(req.user.id).select('name email phone phoneSet').lean();
+        ok(res, { keyId: cfg.keyId, mode: cfg.mode, orderId: attempt.gatewayOrderId, amountPaise: attempt.amountPaise, currency: 'INR', booking: (0, payment_service_1.bookingSummary)(b),
+            customer: { name: customer?.name || '', email: customer?.email || '', contact: customer?.phoneSet ? customer.phone : '' } });
     }
     catch (e) {
         next(e);
