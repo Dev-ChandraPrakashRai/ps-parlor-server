@@ -555,8 +555,8 @@ export async function paymentDetectedFor(booking:any){
 }
 
 
-// ── two-sided unique-paise auto-confirm ─────────────────────────────────────
-// Auto-confirm ONLY when: exact payable paise (base+unique offset) credit
+// ── two-sided exact-amount auto-confirm ───────────────────────────────────
+// Auto-confirm ONLY when: exact payable amount (base, offset 0) credit
 // from signed observer + (BOTH_SIDES: customer claim bhi) + time window +
 // UTR last4 match (dono ho to) + exactly one candidate. Warna NEEDS_REVIEW
 // (REVIEW_REQUIRED) admin popup. MANUAL_ONLY me kabhi auto nahi.
@@ -564,8 +564,7 @@ export async function tryTwoSidedAutoConfirm(opts:{bookingId?:any;observationId?
   const parlor:any=await Parlor.findOne();
   const mode=parlor?resolvePaymentConfig(parlor).autoConfirmMode:'BOTH_SIDES';
   if(mode==='MANUAL_ONLY') return{confirmed:false,reason:'manual_only',mode};
-  const attemptQuery:any={status:{$in:['awaiting_payment','verification_pending']},
-    uniqueOffsetPaise:{$gte:1,$lte:99}};
+  const attemptQuery:any={status:{$in:['awaiting_payment','verification_pending']}};
   if(opts.bookingId) attemptQuery.bookingId=opts.bookingId;
   const attempts:any[]=await PaymentAttempt.find(attemptQuery).sort({createdAt:1}).limit(50);
   for(const attempt of attempts){
@@ -579,7 +578,7 @@ export async function tryTwoSidedAutoConfirm(opts:{bookingId?:any;observationId?
       amountPaise:attempt.amountPaise,status:{$in:['awaiting_payment','verification_pending']},
       _id:{$ne:attempt._id}});
     const obsQuery:any={amountPaise:attempt.amountPaise,
-      matchStatus:{$in:['POSSIBLE_MATCH','EVIDENCE_MATCHED','UNMATCHED','REVIEW_REQUIRED']},
+      matchStatus:{$in:['POSSIBLE_MATCH','EVIDENCE_MATCHED','UNMATCHED','REVIEW_REQUIRED','AMBIGUOUS']},
       consumedAt:null};
     if(opts.observationId) obsQuery._id=opts.observationId;
     const observations:any[]=await PaymentObservation.find(obsQuery).sort({observedAt:1}).limit(10);
@@ -621,7 +620,7 @@ export async function tryTwoSidedAutoConfirm(opts:{bookingId?:any;observationId?
       obs.matchStatus='EVIDENCE_MATCHED';obs.matchedAttemptId=attempt._id;
       obs.matchedBookingId=booking._id;obs.consumedAt=new Date();
       obs.autoConfirmedBookingCode=booking.code;
-      obs.reasons=[...(obs.reasons||[]),`auto-confirmed ${by}: exact unique paise + ${claimed?'customer claim + ':''}signed observer credit`];
+      obs.reasons=[...(obs.reasons||[]),`auto-confirmed ${by}: exact amount + ${claimed?'customer claim + ':''}signed observer credit`];
       await obs.save();
       await PaymentReconciliationCase.findOneAndUpdate({observationId:obs._id},
         {$set:{matchStatus:'EVIDENCE_MATCHED',status:'RESOLVED',resolution:by,

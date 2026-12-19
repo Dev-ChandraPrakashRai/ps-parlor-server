@@ -141,7 +141,7 @@ describe('payment attempt flow (in-memory Mongo)',()=>{
       const r1=await getOrCreatePaymentAttempt(b,parlor);
       expect(r1.expired).toBe(false);
       expect(r1.attempt.status).toBe('awaiting_payment');
-      expect(r1.attempt.baseAmountPaise).toBe(5000); expect(r1.attempt.amountPaise).toBe(5000+r1.attempt.uniqueOffsetPaise);
+      expect(r1.attempt.baseAmountPaise).toBe(5000); expect(r1.attempt.uniqueOffsetPaise).toBe(0); expect(r1.attempt.amountPaise).toBe(5000);
       expect(r1.attempt.recipientVpaSnapshot).toBe('chandrarai655@naviaxis');
       expect(new Date(r1.attempt.expiresAt).getTime()-Date.now()).toBeGreaterThan(9*60*1000);
       const r2=await getOrCreatePaymentAttempt(b,parlor);
@@ -258,7 +258,7 @@ describe('UPI app selector URIs (merchant Paytm, ₹1 test)',()=>{
     expect(uri).toBe('upi://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
   });
   it('har app package intent me same payload + browser fallback',()=>{
-    expect(UPI_APPS.map((a:any)=>a.name)).toEqual(['GPay','PhonePe','Paytm','BHIM','Navi']);
+    expect(UPI_APPS.map((a:any)=>a.name)).toEqual(['PhonePe','Paytm','BHIM','Navi']); // GPay direct intent hataya gaya
     for(const app of UPI_APPS){
       const href=androidIntentUrl(uri,app.pkg);
       expect(href.startsWith('intent://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456#Intent;scheme=upi;package='+app.pkg)).toBe(true);
@@ -268,7 +268,6 @@ describe('UPI app selector URIs (merchant Paytm, ₹1 test)',()=>{
   });
   it('app scheme variants payload nahi badalte',()=>{
     const byName=Object.fromEntries(UPI_APPS.map((a:any)=>[a.name,a]));
-    expect(appSchemeUrl(uri,byName.GPay)).toBe('tez://upi/pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
     expect(appSchemeUrl(uri,byName.PhonePe)).toContain('phonepe://pay?pa=');
     expect(appSchemeUrl(uri,byName.Paytm)).toContain('paytmmp://pay?pa=');
     expect(appSchemeUrl(uri,byName.BHIM)).toContain('bhim://pay?pa=');

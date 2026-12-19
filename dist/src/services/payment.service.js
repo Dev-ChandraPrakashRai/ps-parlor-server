@@ -13,6 +13,7 @@ exports.activeAttempt = activeAttempt;
 exports.resolvePaymentProvider = resolvePaymentProvider;
 exports.attachGatewayToAttempt = attachGatewayToAttempt;
 exports.allocateUniquePaise = allocateUniquePaise;
+exports.normalizeExactAmount = normalizeExactAmount;
 exports.expireAttemptIfNeeded = expireAttemptIfNeeded;
 exports.getOrCreatePaymentAttempt = getOrCreatePaymentAttempt;
 exports.paymentStatusFor = paymentStatusFor;
@@ -270,20 +271,26 @@ async function attachGatewayToAttempt(attempt, booking, provider = resolvePaymen
         return { attached: false, provider: 'manual_upi', error: attempt.failureReason };
     }
 }
-// Unique paise allocator: payable = base + offset(1..99), offset unused by
-// any other active pending attempt with same base. Single DO serializes
-// requests, so check-then-create cannot race another allocator here.
-// Exhausted (99 concurrent same-base) -> offset 0, manual admin verify.
-async function allocateUniquePaise(baseAmountPaise, now = new Date()) {
-    const active = await models_1.PaymentAttempt.find({
-        baseAmountPaise, status: { $in: ['awaiting_payment', 'verification_pending', 'reconciliation_required'] },
-        $or: [{ expiresAt: { $gt: now } }, { claimedAt: { $exists: true, $ne: null } }],
-    }).select('uniqueOffsetPaise').lean();
-    const used = new Set(active.map(a => a.uniqueOffsetPaise).filter((n) => n >= 1 && n <= 99));
-    for (let i = 1; i <= 99; i++)
-        if (!used.has(i))
-            return i;
+// Exact amount (owner order 2026-12-19): payable = base amount hi hoga,
+// unique paise offset NAHI (₹1.00 / ₹70.00, ₹1.05 jaisa nahi). Auto-confirm
+// exact amount match par chalega; same amount ki multiple active booking ho
+// to ambiguity -> admin review (connect.service). Export compat ke liye rakha.
+async function allocateUniquePaise(_baseAmountPaise, _now = new Date()) {
     return 0;
+}
+// Purana awaiting attempt (offset wala, claim nahi hua) exact amount par
+// normalize karo taaki payment page par ₹1.05 ki jagah ₹1.00 dikhe.
+async function normalizeExactAmount(attempt, booking) {
+    if (!attempt || attempt.status !== 'awaiting_payment' || attempt.claimedAt)
+        return attempt;
+    const base = attempt.baseAmountPaise ?? (0, exports.amountPaiseOf)(booking);
+    if (attempt.amountPaise !== base || attempt.uniqueOffsetPaise !== 0) {
+        attempt.amountPaise = base;
+        attempt.baseAmountPaise = base;
+        attempt.uniqueOffsetPaise = 0;
+        await attempt.save();
+    }
+    return attempt;
 }
 async function createAttempt(booking, config, now = new Date(), provider, attachGateway = true) {
     const attemptId = new mongoose_1.Types.ObjectId();
@@ -337,6 +344,7 @@ async function getOrCreatePaymentAttempt(booking, parlor, now = new Date(), deps
         return { attempt: await latestAttempt(booking._id), config, expired: false, alreadyPaid: true };
     const active = await activeAttempt(booking._id);
     if (active) {
+        await normalizeExactAmount(active, booking);
         if (await expireAttemptIfNeeded(booking, active, now))
             return { attempt: active, config, expired: true, alreadyPaid: false };
         // Idempotent gateway retry: an awaiting attempt without a gateway
@@ -418,6 +426,8 @@ async function claimUpiPayment(booking, parlor, utrRaw, now = new Date(), utrLas
     }
     const config = resolvePaymentConfig(parlor);
     let attempt = await activeAttempt(booking._id);
+    if (attempt)
+        await normalizeExactAmount(attempt, booking);
     let late = false;
     if (attempt) {
         // Claiming after the 10-min window: money may have moved but the slot

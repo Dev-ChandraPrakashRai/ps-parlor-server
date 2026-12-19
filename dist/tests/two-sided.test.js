@@ -28,16 +28,25 @@ async function mkBooking(total = 120) {
     station = await models_1.GamingStation.create({ parlorId: parlor._id, name: 'S1', consoleTypeId: ct._id });
 });
 (0, vitest_1.afterAll)(async () => { await mongoose_1.default.disconnect(); await mongod.stop(); });
-(0, vitest_1.describe)('unique paise + two-sided auto-confirm', () => {
-    (0, vitest_1.it)('allocator: same base gets different offsets, no collision', async () => {
-        const b1 = await mkBooking(), b2 = await mkBooking();
+(0, vitest_1.describe)('exact amount (offset 0) + two-sided auto-confirm', () => {
+    (0, vitest_1.it)('exact amount: offset 0, ₹1.00 aur ₹120.00 hi payable', async () => {
+        const b1 = await mkBooking(1), b2 = await mkBooking();
         const a1 = (await (0, payment_service_1.getOrCreatePaymentAttempt)(b1, parlor)).attempt;
         const a2 = (await (0, payment_service_1.getOrCreatePaymentAttempt)(b2, parlor)).attempt;
-        (0, vitest_1.expect)(a1.baseAmountPaise).toBe(12000);
-        (0, vitest_1.expect)(a1.uniqueOffsetPaise).toBeGreaterThanOrEqual(1);
-        (0, vitest_1.expect)(a2.uniqueOffsetPaise).not.toBe(a1.uniqueOffsetPaise);
-        (0, vitest_1.expect)(a1.amountPaise).toBe(12000 + a1.uniqueOffsetPaise);
-        (0, vitest_1.expect)(await (0, payment_service_1.allocateUniquePaise)(12000)).not.toBe(a1.uniqueOffsetPaise);
+        (0, vitest_1.expect)(a1.baseAmountPaise).toBe(100);
+        (0, vitest_1.expect)(a1.uniqueOffsetPaise).toBe(0);
+        (0, vitest_1.expect)(a1.amountPaise).toBe(100);
+        (0, vitest_1.expect)(a2.uniqueOffsetPaise).toBe(0);
+        (0, vitest_1.expect)(a2.amountPaise).toBe(12000);
+        (0, vitest_1.expect)(await (0, payment_service_1.allocateUniquePaise)(100)).toBe(0);
+        // purana offset wala awaiting attempt bhi exact par normalize ho jata hai
+        a1.amountPaise = 105;
+        a1.uniqueOffsetPaise = 5;
+        await a1.save();
+        const again = (await (0, payment_service_1.getOrCreatePaymentAttempt)(b1, parlor)).attempt;
+        (0, vitest_1.expect)(again.amountPaise).toBe(100);
+        (0, vitest_1.expect)(again.uniqueOffsetPaise).toBe(0);
+        await models_1.PaymentAttempt.updateMany({ _id: { $in: [a1._id, a2._id] } }, { $set: { status: 'expired' } });
     });
     (0, vitest_1.it)('both sides: claim + exact credit auto-confirms; duplicate event no double', async () => {
         const b = await mkBooking(70);
@@ -58,8 +67,8 @@ async function mkBooking(total = 120) {
         (0, vitest_1.expect)(dup.duplicate).toBe(true);
         (0, vitest_1.expect)(await models_1.PaymentObservation.countDocuments({ eventId: 'ev-ts-1' })).toBe(1);
     });
-    (0, vitest_1.it)('wrong paise (base amount) does not auto-confirm', async () => {
-        const b = await mkBooking(70);
+    (0, vitest_1.it)('wrong amount does not auto-confirm', async () => {
+        const b = await mkBooking(71);
         const a = (await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor)).attempt;
         await (0, payment_service_1.claimUpiPayment)(b, parlor, undefined, new Date());
         await (0, connect_service_1.ingestEvidence)({ eventId: 'ev-ts-2', amountPaise: 7000, receivingAccountId: 'paytm.s4fqh7j@pty',
@@ -67,10 +76,10 @@ async function mkBooking(total = 120) {
         const r = await (0, connect_service_1.tryTwoSidedAutoConfirm)({ bookingId: b._id });
         (0, vitest_1.expect)(r.confirmed).toBe(false);
         (0, vitest_1.expect)((await models_1.Booking.findById(b._id)).paymentStatus).not.toBe('paid');
-        (0, vitest_1.expect)(a.amountPaise).not.toBe(7000);
+        (0, vitest_1.expect)(a.amountPaise).toBe(7100);
     });
     (0, vitest_1.it)('UTR last4 mismatch -> NEEDS_REVIEW, not paid', async () => {
-        const b = await mkBooking(70);
+        const b = await mkBooking(72);
         const a = (await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor)).attempt;
         await (0, payment_service_1.claimUpiPayment)(b, parlor, undefined, new Date(), '1111');
         await (0, connect_service_1.ingestEvidence)({ eventId: 'ev-ts-3', amountPaise: a.amountPaise, receivingAccountId: 'paytm.s4fqh7j@pty',
@@ -80,10 +89,26 @@ async function mkBooking(total = 120) {
         const obs = await models_1.PaymentObservation.findOne({ eventId: 'ev-ts-3' });
         (0, vitest_1.expect)(obs.matchStatus).toBe('REVIEW_REQUIRED');
     });
+    (0, vitest_1.it)('same exact amount multiple active -> NEEDS_REVIEW, auto-confirm nahi', async () => {
+        const b1 = await mkBooking(80), b2 = await mkBooking(80);
+        await (0, payment_service_1.getOrCreatePaymentAttempt)(b1, parlor);
+        await (0, payment_service_1.getOrCreatePaymentAttempt)(b2, parlor);
+        await (0, payment_service_1.claimUpiPayment)(b1, parlor, undefined, new Date());
+        await (0, payment_service_1.claimUpiPayment)(b2, parlor, undefined, new Date());
+        await (0, connect_service_1.ingestEvidence)({ eventId: 'ev-ts-amb', amountPaise: 8000, receivingAccountId: 'paytm.s4fqh7j@pty',
+            receivingAccount: 'paytm.s4fqh7j@pty', observedAt: new Date().toISOString(), sourceApp: 'paytm' }, null);
+        const r = await (0, connect_service_1.tryTwoSidedAutoConfirm)({ bookingId: b1._id });
+        (0, vitest_1.expect)(r.confirmed).toBe(false);
+        (0, vitest_1.expect)(r.needsReview).toBe(true);
+        (0, vitest_1.expect)((await models_1.Booking.findById(b1._id)).paymentStatus).not.toBe('paid');
+        (0, vitest_1.expect)((await models_1.Booking.findById(b2._id)).paymentStatus).not.toBe('paid');
+        const obs = await models_1.PaymentObservation.findOne({ eventId: 'ev-ts-amb' });
+        (0, vitest_1.expect)(obs.matchStatus).toBe('REVIEW_REQUIRED');
+    });
     (0, vitest_1.it)('MANUAL_ONLY never auto-confirms', async () => {
         parlor.paymentConfig.autoConfirmMode = 'MANUAL_ONLY';
         await parlor.save();
-        const b = await mkBooking(70);
+        const b = await mkBooking(73);
         const a = (await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor)).attempt;
         await (0, payment_service_1.claimUpiPayment)(b, parlor, undefined, new Date());
         await (0, connect_service_1.ingestEvidence)({ eventId: 'ev-ts-4', amountPaise: a.amountPaise, receivingAccountId: 'paytm.s4fqh7j@pty',

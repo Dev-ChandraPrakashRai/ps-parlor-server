@@ -24,16 +24,22 @@ beforeAll(async()=>{
 });
 afterAll(async()=>{await mongoose.disconnect();await mongod.stop();});
 
-describe('unique paise + two-sided auto-confirm',()=>{
-  it('allocator: same base gets different offsets, no collision',async()=>{
-    const b1=await mkBooking(),b2=await mkBooking();
+describe('exact amount (offset 0) + two-sided auto-confirm',()=>{
+  it('exact amount: offset 0, ₹1.00 aur ₹120.00 hi payable',async()=>{
+    const b1=await mkBooking(1),b2=await mkBooking();
     const a1=(await getOrCreatePaymentAttempt(b1,parlor)).attempt;
     const a2=(await getOrCreatePaymentAttempt(b2,parlor)).attempt;
-    expect(a1.baseAmountPaise).toBe(12000);
-    expect(a1.uniqueOffsetPaise).toBeGreaterThanOrEqual(1);
-    expect(a2.uniqueOffsetPaise).not.toBe(a1.uniqueOffsetPaise);
-    expect(a1.amountPaise).toBe(12000+a1.uniqueOffsetPaise);
-    expect(await allocateUniquePaise(12000)).not.toBe(a1.uniqueOffsetPaise);
+    expect(a1.baseAmountPaise).toBe(100);
+    expect(a1.uniqueOffsetPaise).toBe(0);
+    expect(a1.amountPaise).toBe(100);
+    expect(a2.uniqueOffsetPaise).toBe(0);
+    expect(a2.amountPaise).toBe(12000);
+    expect(await allocateUniquePaise(100)).toBe(0);
+    // purana offset wala awaiting attempt bhi exact par normalize ho jata hai
+    a1.amountPaise=105;a1.uniqueOffsetPaise=5;await a1.save();
+    const again=(await getOrCreatePaymentAttempt(b1,parlor)).attempt;
+    expect(again.amountPaise).toBe(100);expect(again.uniqueOffsetPaise).toBe(0);
+    await PaymentAttempt.updateMany({_id:{$in:[a1._id,a2._id]}},{$set:{status:'expired'}});
   });
   it('both sides: claim + exact credit auto-confirms; duplicate event no double',async()=>{
     const b=await mkBooking(70);
@@ -53,8 +59,8 @@ describe('unique paise + two-sided auto-confirm',()=>{
     expect(dup.duplicate).toBe(true);
     expect(await PaymentObservation.countDocuments({eventId:'ev-ts-1'})).toBe(1);
   });
-  it('wrong paise (base amount) does not auto-confirm',async()=>{
-    const b=await mkBooking(70);
+  it('wrong amount does not auto-confirm',async()=>{
+    const b=await mkBooking(71);
     const a=(await getOrCreatePaymentAttempt(b,parlor)).attempt;
     await claimUpiPayment(b,parlor,undefined,new Date());
     await ingestEvidence({eventId:'ev-ts-2',amountPaise:7000,receivingAccountId:'paytm.s4fqh7j@pty',
@@ -62,10 +68,10 @@ describe('unique paise + two-sided auto-confirm',()=>{
     const r=await tryTwoSidedAutoConfirm({bookingId:b._id});
     expect(r.confirmed).toBe(false);
     expect((await Booking.findById(b._id))!.paymentStatus).not.toBe('paid');
-    expect(a.amountPaise).not.toBe(7000);
+    expect(a.amountPaise).toBe(7100);
   });
   it('UTR last4 mismatch -> NEEDS_REVIEW, not paid',async()=>{
-    const b=await mkBooking(70);
+    const b=await mkBooking(72);
     const a=(await getOrCreatePaymentAttempt(b,parlor)).attempt;
     await claimUpiPayment(b,parlor,undefined,new Date(),'1111');
     await ingestEvidence({eventId:'ev-ts-3',amountPaise:a.amountPaise,receivingAccountId:'paytm.s4fqh7j@pty',
@@ -75,9 +81,23 @@ describe('unique paise + two-sided auto-confirm',()=>{
     const obs:any=await PaymentObservation.findOne({eventId:'ev-ts-3'});
     expect(obs.matchStatus).toBe('REVIEW_REQUIRED');
   });
+  it('same exact amount multiple active -> NEEDS_REVIEW, auto-confirm nahi',async()=>{
+    const b1=await mkBooking(80),b2=await mkBooking(80);
+    await getOrCreatePaymentAttempt(b1,parlor);
+    await getOrCreatePaymentAttempt(b2,parlor);
+    await claimUpiPayment(b1,parlor,undefined,new Date());
+    await claimUpiPayment(b2,parlor,undefined,new Date());
+    await ingestEvidence({eventId:'ev-ts-amb',amountPaise:8000,receivingAccountId:'paytm.s4fqh7j@pty',
+      receivingAccount:'paytm.s4fqh7j@pty',observedAt:new Date().toISOString(),sourceApp:'paytm'},null);
+    const r=await tryTwoSidedAutoConfirm({bookingId:b1._id});    expect(r.confirmed).toBe(false);expect(r.needsReview).toBe(true);
+    expect((await Booking.findById(b1._id))!.paymentStatus).not.toBe('paid');
+    expect((await Booking.findById(b2._id))!.paymentStatus).not.toBe('paid');
+    const obs:any=await PaymentObservation.findOne({eventId:'ev-ts-amb'});
+    expect(obs.matchStatus).toBe('REVIEW_REQUIRED');
+  });
   it('MANUAL_ONLY never auto-confirms',async()=>{
     parlor.paymentConfig.autoConfirmMode='MANUAL_ONLY';await parlor.save();
-    const b=await mkBooking(70);
+    const b=await mkBooking(73);
     const a=(await getOrCreatePaymentAttempt(b,parlor)).attempt;
     await claimUpiPayment(b,parlor,undefined,new Date());
     await ingestEvidence({eventId:'ev-ts-4',amountPaise:a.amountPaise,receivingAccountId:'paytm.s4fqh7j@pty',

@@ -177,7 +177,8 @@ const models_1 = require("../src/models");
             (0, vitest_1.expect)(r1.expired).toBe(false);
             (0, vitest_1.expect)(r1.attempt.status).toBe('awaiting_payment');
             (0, vitest_1.expect)(r1.attempt.baseAmountPaise).toBe(5000);
-            (0, vitest_1.expect)(r1.attempt.amountPaise).toBe(5000 + r1.attempt.uniqueOffsetPaise);
+            (0, vitest_1.expect)(r1.attempt.uniqueOffsetPaise).toBe(0);
+            (0, vitest_1.expect)(r1.attempt.amountPaise).toBe(5000);
             (0, vitest_1.expect)(r1.attempt.recipientVpaSnapshot).toBe('chandrarai655@naviaxis');
             (0, vitest_1.expect)(new Date(r1.attempt.expiresAt).getTime() - Date.now()).toBeGreaterThan(9 * 60 * 1000);
             const r2 = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
@@ -291,7 +292,7 @@ const upiApps_js_1 = require("../../user-app/src/upiApps.js");
         (0, vitest_1.expect)(uri).toBe('upi://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
     });
     (0, vitest_1.it)('har app package intent me same payload + browser fallback', () => {
-        (0, vitest_1.expect)(upiApps_js_1.UPI_APPS.map((a) => a.name)).toEqual(['GPay', 'PhonePe', 'Paytm', 'BHIM', 'Navi']);
+        (0, vitest_1.expect)(upiApps_js_1.UPI_APPS.map((a) => a.name)).toEqual(['PhonePe', 'Paytm', 'BHIM', 'Navi']); // GPay direct intent hataya gaya
         for (const app of upiApps_js_1.UPI_APPS) {
             const href = (0, upiApps_js_1.androidIntentUrl)(uri, app.pkg);
             (0, vitest_1.expect)(href.startsWith('intent://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456#Intent;scheme=upi;package=' + app.pkg)).toBe(true);
@@ -301,7 +302,6 @@ const upiApps_js_1 = require("../../user-app/src/upiApps.js");
     });
     (0, vitest_1.it)('app scheme variants payload nahi badalte', () => {
         const byName = Object.fromEntries(upiApps_js_1.UPI_APPS.map((a) => [a.name, a]));
-        (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.GPay)).toBe('tez://upi/pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
         (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.PhonePe)).toContain('phonepe://pay?pa=');
         (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.Paytm)).toContain('paytmmp://pay?pa=');
         (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.BHIM)).toContain('bhim://pay?pa=');
