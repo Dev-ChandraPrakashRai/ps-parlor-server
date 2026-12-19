@@ -102,6 +102,10 @@ async function confirmByOrder(orderId, amountPaise, deliveryId, provider, event,
         attempt.paymentProvider = 'razorpay';
         attempt.paymentMethod = 'RAZORPAY';
     }
+    if (provider === 'jadupe') {
+        attempt.paymentProvider = 'jadupe';
+        attempt.paymentMethod = 'JADUPE';
+    }
     await attempt.save();
     await (0, payment_service_1.verifyPayment)(booking, attempt, { verifiedBy: `gateway:${provider}` });
     ev.status = 'processed';
@@ -112,7 +116,7 @@ async function confirmByOrder(orderId, amountPaise, deliveryId, provider, event,
 exports.gatewayWebhook.post('/gateway/:provider', express_1.default.raw({ type: '*/*', limit: '256kb' }), async (req, res) => {
     try {
         const provider = String(req.params.provider || '').toLowerCase();
-        if (!['paytm', 'razorpay'].includes(provider))
+        if (!['paytm', 'razorpay', 'jadupe'].includes(provider))
             return res.status(404).json({ error: 'UNKNOWN_PROVIDER' });
         const gw = await loadGateway(provider);
         if (!gw)
@@ -129,6 +133,28 @@ exports.gatewayWebhook.post('/gateway/:provider', express_1.default.raw({ type: 
                 return res.json({ ok: true, ignored: true, event });
             const deliveryId = String(req.headers['x-razorpay-event-id'] || entity.id || crypto_1.default.createHash('sha256').update(raw).digest('hex'));
             const r = await confirmByOrder(String(entity.order_id || ''), Number(entity.amount || 0), deliveryId, provider, event, raw, String(entity.id || ''));
+            return res.status(r.statusCode).json(r.body);
+        }
+        if (provider === 'jadupe') {
+            // Docs me signature nahi: webhook sirf trigger hai. Confirm tabhi jab
+            // server-to-server status API success + exact amount bole.
+            let body = {};
+            try {
+                body = JSON.parse(raw.toString('utf8') || '{}');
+            }
+            catch {
+                body = Object.fromEntries(new URLSearchParams(raw.toString('utf8')));
+            }
+            const txnId = String(body.txn_id || body.txnId || body.id || body.data?.txn_id || body.data?.id || body.transaction?.id || '');
+            if (!txnId)
+                return res.json({ ok: true, ignored: true, reason: 'no txn id' });
+            const attempt = await models_1.PaymentAttempt.findOne({ gatewayOrderId: txnId, paymentProvider: 'jadupe' }).sort({ createdAt: -1 });
+            if (!attempt)
+                return res.json({ ok: true, ignored: true, reason: 'attempt not found' });
+            const txn = await (0, gateway_service_1.checkJadupeStatus)(gw.secret, txnId);
+            if (!(0, gateway_service_1.jadupePaymentConfirmed)(txn, attempt.amountPaise, txnId))
+                return res.json({ ok: true, ignored: true, status: txn.status || 'ongoing' });
+            const r = await confirmByOrder(txnId, attempt.amountPaise, `jadupe:${txnId}:paid`, provider, 'payment.captured', raw, txnId);
             return res.status(r.statusCode).json(r.body);
         }
         // Paytm: form-encoded ya JSON params + CHECKSUMHASH (merchant key se verify)

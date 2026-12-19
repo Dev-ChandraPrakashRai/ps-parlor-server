@@ -45,7 +45,7 @@ exports.api.get('/config/public', async (_req, res, next) => { try {
     pub(res, 15);
     const p = await models_1.Parlor.findOne().select('upiId name reviewUrl paymentConfig').lean();
     const gw = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
-    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', reviewUrl: p?.reviewUrl || '', gateway: (0, gateway_service_1.publicRazorpay)(gw), whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
+    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', reviewUrl: p?.reviewUrl || '', gateway: (0, gateway_service_1.publicGateway)(gw), whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
 }
 catch (e) {
     next(e);
@@ -478,6 +478,78 @@ exports.api.post('/bookings/:id/razorpay-verify', auth_1.requireAuth, async (req
         next(e);
     }
 });
+// ── JaduPe checkout (Bearer token admin config me encrypted, server-only) ──
+// Docs me webhook signature nahi: confirm sirf server status-check par.
+exports.api.post('/bookings/:id/jadupe-order', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        if (b.paymentStatus === 'paid')
+            return ok(res, { alreadyPaid: true, booking: (0, payment_service_1.bookingSummary)(b) });
+        const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+        const cfg = (0, gateway_service_1.jadupeConfig)(parlor);
+        if (!cfg)
+            return res.status(503).json({ error: 'GATEWAY_DISABLED', message: 'JaduPe band hai — QR se pay karo' });
+        const { attempt, expired } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
+        if (expired)
+            return res.status(410).json({ error: 'ATTEMPT_EXPIRED', message: 'Payment window khatam — dobara booking karo' });
+        if (attempt.paymentProvider === 'jadupe' && attempt.gatewayOrderId && attempt.gatewayCheckoutUrl)
+            return ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, paymentLink: attempt.gatewayCheckoutUrl, amountPaise: attempt.amountPaise, booking: (0, payment_service_1.bookingSummary)(b) });
+        const customer = await models_1.User.findById(req.user.id).select('name email phone phoneSet').lean();
+        const site = (env_1.env.siteUrl || 'https://novyx.novyx-gaming.workers.dev').replace(/\/$/, '');
+        const txn = await (0, gateway_service_1.createJadupeTransaction)(cfg.token, { amountPaise: attempt.amountPaise,
+            name: customer?.name || '', email: customer?.email || '', mobile: customer?.phoneSet ? customer.phone : '',
+            redirectUrl: `${site}/payment/${b._id}` });
+        attempt.paymentProvider = 'jadupe';
+        attempt.paymentMethod = 'JADUPE';
+        attempt.gatewayOrderId = txn.txnId;
+        attempt.gatewayCheckoutUrl = txn.paymentLink;
+        attempt.gatewayStatus = 'CREATED';
+        attempt.gatewayUpdatedAt = new Date();
+        await attempt.save();
+        if (!(await models_1.Payment.findOne({ providerOrderId: txn.txnId })))
+            await models_1.Payment.create({ bookingId: b._id, userId: req.user.id, provider: 'jadupe', providerOrderId: txn.txnId, amount: attempt.amountPaise / 100, status: 'created', method: 'JaduPe', kind: 'collection', channel: 'online', idempotencyKey: `jadupe-order:${txn.txnId}` });
+        ok(res, { provider: 'jadupe', txnId: txn.txnId, paymentLink: txn.paymentLink, amountPaise: attempt.amountPaise, booking: (0, payment_service_1.bookingSummary)(b) });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.api.post('/bookings/:id/jadupe-verify', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        if (b.paymentStatus === 'paid')
+            return ok(res, { paid: true, alreadyPaid: true, booking: (0, payment_service_1.bookingSummary)(b) });
+        const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+        const cfg = (0, gateway_service_1.jadupeConfig)(parlor);
+        if (!cfg)
+            return res.status(503).json({ error: 'GATEWAY_DISABLED' });
+        const { attempt } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
+        if (!attempt || attempt.paymentProvider !== 'jadupe' || !attempt.gatewayOrderId)
+            return res.status(400).json({ error: 'ORDER_NOT_FOUND', message: 'Pehle JaduPe payment shuru karo' });
+        const txn = await (0, gateway_service_1.checkJadupeStatus)(cfg.token, attempt.gatewayOrderId);
+        attempt.gatewayStatus = String(txn.status || 'UNKNOWN').toUpperCase();
+        attempt.gatewayUpdatedAt = new Date();
+        if (!(0, gateway_service_1.jadupePaymentConfirmed)(txn, attempt.amountPaise, attempt.gatewayOrderId)) {
+            await attempt.save();
+            return ok(res, { paid: false, status: txn.status || 'ongoing', message: 'Payment abhi confirm nahi hua — dobara pay mat karo, thodi der me check karo', booking: (0, payment_service_1.bookingSummary)(b) });
+        }
+        attempt.gatewayStatus = 'PAID';
+        attempt.gatewayPaymentId = attempt.gatewayOrderId;
+        attempt.transactionReference = attempt.gatewayOrderId;
+        await attempt.save();
+        await (0, payment_service_1.verifyPayment)(b, attempt, { verifiedBy: 'gateway:jadupe' });
+        await models_1.Payment.updateOne({ providerOrderId: attempt.gatewayOrderId }, { $set: { providerPaymentId: attempt.gatewayOrderId, status: 'paid', transactionReference: attempt.gatewayOrderId, occurredAt: new Date() } });
+        (0, push_service_1.notifyAdminPush)({ title: 'JaduPe payment ho gaya', body: `${b.code} · ₹${b.total} · booking confirm`, url: '/admin/', tag: `jdp-${b._id}` });
+        ok(res, { paid: true, booking: (0, payment_service_1.bookingSummary)(b) });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 // ── UPI payment engine (manual QR + UTR claim; see PAYMENT-ENGINE.md) ──────
 // Personal recipient VPA => intent links unsupported (payer-app risk policy);
 // intentUri har mode me; tr/url/orgid/sign kabhi nahi, mc sirf genuine QR wala.
@@ -491,7 +563,7 @@ exports.api.get('/payments/upi-details', async (_req, res, next) => {
             paymentMode: cfg.paymentMode, recipientVpa: cfg.recipientVpa, registeredName: cfg.registeredName,
             providerName: cfg.providerName, merchantIntentEnabled: cfg.merchantIntentEnabled,
             verifiedMerchantConfiguration: cfg.verifiedMerchantConfiguration, intentSupported: cfg.intentSupported,
-            merchantQrAsset: cfg.merchantQrAsset, staticQr: cfg.staticQr, gateway: (0, gateway_service_1.publicRazorpay)(p) });
+            merchantQrAsset: cfg.merchantQrAsset, staticQr: cfg.staticQr, gateway: (0, gateway_service_1.publicGateway)(p) });
     }
     catch (e) {
         next(e);
@@ -518,7 +590,7 @@ exports.api.post('/bookings/:id/payment-attempt', auth_1.requireAuth, async (req
             payment: { ...config, amount: amountPaise / 100, amountPaise, payableAmountStr: (amountPaise / 100).toFixed(2), baseAmountPaise: attempt?.baseAmountPaise ?? null, uniqueOffsetPaise: attempt?.uniqueOffsetPaise ?? 0, qrUri,
                 intentUri: qrUri, intentUriNoAmount: upiQ?.upiUriNoAmount ?? null, upiUri: qrUri, upiUriNoAmount: upiQ?.upiUriNoAmount ?? null,
                 withAmountQuery: upiQ?.withAmountQuery ?? null, withoutAmountQuery: upiQ?.withoutAmountQuery ?? null,
-                staticQr: config.staticQr, merchantQrAsset: config.merchantQrAsset, gateway: (0, gateway_service_1.publicRazorpay)(parlor) },
+                staticQr: config.staticQr, merchantQrAsset: config.merchantQrAsset, gateway: (0, gateway_service_1.publicGateway)(parlor) },
             serverNow: new Date().toISOString() });
     }
     catch (e) {

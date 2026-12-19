@@ -22,7 +22,7 @@ const paymentConfigSchema = new mongoose_1.Schema({
     verifiedMerchantConfiguration: { type: Boolean, default: false },
     // Optional authorized gateway (Paytm PG / Razorpay) — band default, keys
     // onboarding ke baad hi. Secret encrypted + select:false, frontend me kabhi nahi.
-    gatewayProvider: { type: String, enum: ['none', 'paytm', 'razorpay'], default: 'none' },
+    gatewayProvider: { type: String, enum: ['none', 'paytm', 'razorpay', 'jadupe'], default: 'none' },
     gatewayEnabled: { type: Boolean, default: false },
     gatewayMode: { type: String, enum: ['test', 'live'], default: 'test' },
     gatewayMerchantId: String,
@@ -73,7 +73,7 @@ exports.PaymentAttempt = (0, mongoose_1.model)('PaymentAttempt', new mongoose_1.
     verifiedBy: String,
     rejectionReason: String,
     // ── provider adapter layer (manual_upi default; youpi when enabled) ──
-    paymentProvider: { type: String, enum: ['manual_upi', 'youpi', 'razorpay'], default: 'manual_upi' },
+    paymentProvider: { type: String, enum: ['manual_upi', 'youpi', 'razorpay', 'jadupe'], default: 'manual_upi' },
     merchantId: { type: String, index: true, sparse: true },
     gatewayPaymentId: { type: String, unique: true, sparse: true, index: true },
     gatewayOrderId: { type: String, unique: true, sparse: true, index: true },

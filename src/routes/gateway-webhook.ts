@@ -1,7 +1,7 @@
 import express,{Router} from 'express';
 import crypto from 'crypto';
 import {Parlor,Booking,PaymentAttempt,WebhookEvent} from '../models';
-import {decryptGatewaySecret,gatewayReady,verifyRazorpaySignature,verifyPaytmChecksum} from '../services/gateway.service';
+import {decryptGatewaySecret,gatewayReady,verifyRazorpaySignature,verifyPaytmChecksum,checkJadupeStatus,jadupePaymentConfirmed} from '../services/gateway.service';
 import {verifyPayment} from '../services/payment.service';
 
 // Authorized gateway webhook (Paytm PG / Razorpay) — OPTIONAL, band default.
@@ -37,7 +37,7 @@ async function confirmByOrder(orderId:string,amountPaise:number,deliveryId:strin
   const booking:any=await Booking.findById(attempt.bookingId);
   if(!booking){ ev.status='ignored'; ev.reason='booking not found'; ev.processedAt=new Date(); await ev.save();
     return{statusCode:200,body:{ok:true,ignored:true}}; }
-  attempt.gatewayStatus='PAID'; attempt.gatewayUpdatedAt=new Date(); if(paymentId){attempt.gatewayPaymentId=paymentId; attempt.transactionReference=paymentId;} if(provider==='razorpay'){attempt.paymentProvider='razorpay'; attempt.paymentMethod='RAZORPAY';} await attempt.save();
+  attempt.gatewayStatus='PAID'; attempt.gatewayUpdatedAt=new Date(); if(paymentId){attempt.gatewayPaymentId=paymentId; attempt.transactionReference=paymentId;} if(provider==='razorpay'){attempt.paymentProvider='razorpay'; attempt.paymentMethod='RAZORPAY';} if(provider==='jadupe'){attempt.paymentProvider='jadupe'; attempt.paymentMethod='JADUPE';} await attempt.save();
   await verifyPayment(booking,attempt,{verifiedBy:`gateway:${provider}`});
   ev.status='processed'; ev.processedAt=new Date(); await ev.save();
   return{statusCode:200,body:{ok:true,bookingCode:booking.code}};
@@ -46,7 +46,7 @@ async function confirmByOrder(orderId:string,amountPaise:number,deliveryId:strin
 gatewayWebhook.post('/gateway/:provider',express.raw({type:'*/*',limit:'256kb'}),async(req,res)=>{
   try{
     const provider=String(req.params.provider||'').toLowerCase();
-    if(!['paytm','razorpay'].includes(provider)) return res.status(404).json({error:'UNKNOWN_PROVIDER'});
+    if(!['paytm','razorpay','jadupe'].includes(provider)) return res.status(404).json({error:'UNKNOWN_PROVIDER'});
     const gw=await loadGateway(provider);
     if(!gw) return res.status(503).json({error:'GATEWAY_DISABLED',message:'Gateway band hai — QR + manual verify chal raha hai'});
     const raw:Buffer=Buffer.isBuffer(req.body)?req.body:Buffer.from('');
@@ -61,6 +61,20 @@ gatewayWebhook.post('/gateway/:provider',express.raw({type:'*/*',limit:'256kb'})
         return res.json({ok:true,ignored:true,event});
       const deliveryId=String(req.headers['x-razorpay-event-id']||entity.id||crypto.createHash('sha256').update(raw).digest('hex'));
       const r=await confirmByOrder(String(entity.order_id||''),Number(entity.amount||0),deliveryId,provider,event,raw,String(entity.id||''));
+      return res.status(r.statusCode).json(r.body);
+    }
+    if(provider==='jadupe'){
+      // Docs me signature nahi: webhook sirf trigger hai. Confirm tabhi jab
+      // server-to-server status API success + exact amount bole.
+      let body:any={}; try{ body=JSON.parse(raw.toString('utf8')||'{}'); }catch{ body=Object.fromEntries(new URLSearchParams(raw.toString('utf8'))); }
+      const txnId=String(body.txn_id||body.txnId||body.id||body.data?.txn_id||body.data?.id||body.transaction?.id||'');
+      if(!txnId) return res.json({ok:true,ignored:true,reason:'no txn id'});
+      const attempt:any=await PaymentAttempt.findOne({gatewayOrderId:txnId,paymentProvider:'jadupe'}).sort({createdAt:-1});
+      if(!attempt) return res.json({ok:true,ignored:true,reason:'attempt not found'});
+      const txn:any=await checkJadupeStatus(gw.secret,txnId);
+      if(!jadupePaymentConfirmed(txn,attempt.amountPaise,txnId))
+        return res.json({ok:true,ignored:true,status:txn.status||'ongoing'});
+      const r=await confirmByOrder(txnId,attempt.amountPaise,`jadupe:${txnId}:paid`,provider,'payment.captured',raw,txnId);
       return res.status(r.statusCode).json(r.body);
     }
     // Paytm: form-encoded ya JSON params + CHECKSUMHASH (merchant key se verify)

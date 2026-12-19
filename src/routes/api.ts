@@ -7,14 +7,14 @@ import {findOrCreateEmailUser,normalizeEmail} from '../services/google-user.serv
 import {isValidWalkinCode} from '../services/walkin.service';
 import {notifyAdminPush} from '../services/push.service'; import {paymentDetectedFor,tryTwoSidedAutoConfirm} from '../services/connect.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
 import {buildUpiUri,buildUpiQueries,resolvePaymentConfig,getOrCreatePaymentAttempt,paymentStatusFor,claimUpiPayment,bookingSummary,amountPaiseOf,verifyPayment} from '../services/payment.service';
-import {razorpayConfig,publicRazorpay,createRazorpayOrder,fetchRazorpayPayment,verifyRazorpayCheckout} from '../services/gateway.service';
+import {razorpayConfig,publicRazorpay,publicGateway,createRazorpayOrder,fetchRazorpayPayment,verifyRazorpayCheckout,jadupeConfig,createJadupeTransaction,checkJadupeStatus,jadupePaymentConfirmed} from '../services/gateway.service';
 export const api=Router(); const ok=(res:any,d:any)=>res.json({data:d});
 const pub=(res:any,sec=60)=>res.set('Cache-Control',`public, max-age=${sec}, stale-while-revalidate=${sec*5}`);
 const reg=z.object({name:z.string().min(2),phone:z.string().regex(/^[6-9]\d{9}$/),email:z.string().email().optional().or(z.literal('')),password:z.string().min(8)});
 api.post('/auth/register',async(req,res,next)=>{try{ const b=reg.parse(req.body); if(await User.findOne({phone:b.phone})) return res.status(409).json({error:'PHONE_EXISTS'}); const u:any=await User.create({name:b.name,phone:b.phone,phoneSet:true,email:b.email?normalizeEmail(b.email):undefined,passwordHash:await hashPassword(b.password)}); ok(res,{user:safe(u),access:accessToken(u._id,u.role),refresh:refreshToken(u._id)});}catch(e){next(e)}});
 const safe=(u:any)=>({id:u._id,name:u.name,phone:u.phone,email:u.email,age:u.age,phoneSet:!!u.phoneSet,avatar:u.avatar,role:u.role});
 const authOut=(res:any,u:any)=>ok(res,{user:safe(u),access:accessToken(u._id,u.role),refresh:refreshToken(u._id)});
-api.get('/config/public',async(_req,res,next)=>{try{ pub(res,15); const p:any=await Parlor.findOne().select('upiId name reviewUrl paymentConfig').lean(); const gw:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc'); ok(res,{googleClientId:env.googleClientId||null,upiId:p?.upiId||null,parlorName:p?.name||'NOVYX',reviewUrl:p?.reviewUrl||'',gateway:publicRazorpay(gw),whatsappConfigured:!!(env.whatsappToken&&env.whatsappPhoneId),emailOtpConfigured:!!(env.smtpUser&&env.smtpPass),counterWalkinOnly:true}); }catch(e){next(e)}});
+api.get('/config/public',async(_req,res,next)=>{try{ pub(res,15); const p:any=await Parlor.findOne().select('upiId name reviewUrl paymentConfig').lean(); const gw:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc'); ok(res,{googleClientId:env.googleClientId||null,upiId:p?.upiId||null,parlorName:p?.name||'NOVYX',reviewUrl:p?.reviewUrl||'',gateway:publicGateway(gw),whatsappConfigured:!!(env.whatsappToken&&env.whatsappPhoneId),emailOtpConfigured:!!(env.smtpUser&&env.smtpPass),counterWalkinOnly:true}); }catch(e){next(e)}});
 // Private feedback — Google review NAHI hai. /review page se optional form,
 // admin Alerts me saaf label ke sath jata hai. Review gating nahi: Google
 // review page har star par khulta hai, ye form usse bilkul alag hai.
@@ -147,6 +147,55 @@ api.post('/bookings/:id/razorpay-verify',requireAuth,async(req:Authed,res,next)=
   notifyAdminPush({title:'Razorpay payment ho gaya',body:`${b.code} · ₹${b.total} · booking confirm`,url:'/admin/',tag:`rzp-${b._id}`});
   ok(res,{paid:true,booking:bookingSummary(b)});
 }catch(e){next(e)}});
+
+// ── JaduPe checkout (Bearer token admin config me encrypted, server-only) ──
+// Docs me webhook signature nahi: confirm sirf server status-check par.
+api.post('/bookings/:id/jadupe-order',requireAuth,async(req:Authed,res,next)=>{try{
+  const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id});
+  if(!b) return res.status(404).json({error:'NOT_FOUND'});
+  if(b.paymentStatus==='paid') return ok(res,{alreadyPaid:true,booking:bookingSummary(b)});
+  const parlor:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+  const cfg=jadupeConfig(parlor);
+  if(!cfg) return res.status(503).json({error:'GATEWAY_DISABLED',message:'JaduPe band hai — QR se pay karo'});
+  const {attempt,expired}=await getOrCreatePaymentAttempt(b,parlor);
+  if(expired) return res.status(410).json({error:'ATTEMPT_EXPIRED',message:'Payment window khatam — dobara booking karo'});
+  if(attempt.paymentProvider==='jadupe'&&attempt.gatewayOrderId&&attempt.gatewayCheckoutUrl)
+    return ok(res,{provider:'jadupe',txnId:attempt.gatewayOrderId,paymentLink:attempt.gatewayCheckoutUrl,amountPaise:attempt.amountPaise,booking:bookingSummary(b)});
+  const customer:any=await User.findById(req.user!.id).select('name email phone phoneSet').lean();
+  const site=(env.siteUrl||'https://novyx.novyx-gaming.workers.dev').replace(/\/$/,'');
+  const txn=await createJadupeTransaction(cfg.token,{amountPaise:attempt.amountPaise,
+    name:customer?.name||'',email:customer?.email||'',mobile:customer?.phoneSet?customer.phone:'',
+    redirectUrl:`${site}/payment/${b._id}`});
+  attempt.paymentProvider='jadupe'; attempt.paymentMethod='JADUPE';
+  attempt.gatewayOrderId=txn.txnId; attempt.gatewayCheckoutUrl=txn.paymentLink;
+  attempt.gatewayStatus='CREATED'; attempt.gatewayUpdatedAt=new Date(); await attempt.save();
+  if(!(await Payment.findOne({providerOrderId:txn.txnId})))
+    await Payment.create({bookingId:b._id,userId:req.user!.id,provider:'jadupe',providerOrderId:txn.txnId,amount:attempt.amountPaise/100,status:'created',method:'JaduPe',kind:'collection',channel:'online',idempotencyKey:`jadupe-order:${txn.txnId}`});
+  ok(res,{provider:'jadupe',txnId:txn.txnId,paymentLink:txn.paymentLink,amountPaise:attempt.amountPaise,booking:bookingSummary(b)});
+}catch(e){next(e)}});
+api.post('/bookings/:id/jadupe-verify',requireAuth,async(req:Authed,res,next)=>{try{
+  const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id});
+  if(!b) return res.status(404).json({error:'NOT_FOUND'});
+  if(b.paymentStatus==='paid') return ok(res,{paid:true,alreadyPaid:true,booking:bookingSummary(b)});
+  const parlor:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+  const cfg=jadupeConfig(parlor);
+  if(!cfg) return res.status(503).json({error:'GATEWAY_DISABLED'});
+  const {attempt}=await getOrCreatePaymentAttempt(b,parlor);
+  if(!attempt||attempt.paymentProvider!=='jadupe'||!attempt.gatewayOrderId)
+    return res.status(400).json({error:'ORDER_NOT_FOUND',message:'Pehle JaduPe payment shuru karo'});
+  const txn:any=await checkJadupeStatus(cfg.token,attempt.gatewayOrderId);
+  attempt.gatewayStatus=String(txn.status||'UNKNOWN').toUpperCase(); attempt.gatewayUpdatedAt=new Date();
+  if(!jadupePaymentConfirmed(txn,attempt.amountPaise,attempt.gatewayOrderId)){
+    await attempt.save();
+    return ok(res,{paid:false,status:txn.status||'ongoing',message:'Payment abhi confirm nahi hua — dobara pay mat karo, thodi der me check karo',booking:bookingSummary(b)});
+  }
+  attempt.gatewayStatus='PAID'; attempt.gatewayPaymentId=attempt.gatewayOrderId;
+  attempt.transactionReference=attempt.gatewayOrderId; await attempt.save();
+  await verifyPayment(b,attempt,{verifiedBy:'gateway:jadupe'});
+  await Payment.updateOne({providerOrderId:attempt.gatewayOrderId},{$set:{providerPaymentId:attempt.gatewayOrderId,status:'paid',transactionReference:attempt.gatewayOrderId,occurredAt:new Date()}});
+  notifyAdminPush({title:'JaduPe payment ho gaya',body:`${b.code} · ₹${b.total} · booking confirm`,url:'/admin/',tag:`jdp-${b._id}`});
+  ok(res,{paid:true,booking:bookingSummary(b)});
+}catch(e){next(e)}});
 // ── UPI payment engine (manual QR + UTR claim; see PAYMENT-ENGINE.md) ──────
 // Personal recipient VPA => intent links unsupported (payer-app risk policy);
 // intentUri har mode me; tr/url/orgid/sign kabhi nahi, mc sirf genuine QR wala.
@@ -157,7 +206,7 @@ api.get('/payments/upi-details',async(_req,res,next)=>{try{
     paymentMode:cfg.paymentMode,recipientVpa:cfg.recipientVpa,registeredName:cfg.registeredName,
     providerName:cfg.providerName,merchantIntentEnabled:cfg.merchantIntentEnabled,
     verifiedMerchantConfiguration:cfg.verifiedMerchantConfiguration,intentSupported:cfg.intentSupported,
-    merchantQrAsset:cfg.merchantQrAsset,staticQr:cfg.staticQr,gateway:publicRazorpay(p)});
+    merchantQrAsset:cfg.merchantQrAsset,staticQr:cfg.staticQr,gateway:publicGateway(p)});
 }catch(e){next(e)}});
 api.post('/bookings/:id/payment-attempt',requireAuth,async(req:Authed,res,next)=>{try{
   const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id});
@@ -177,7 +226,7 @@ api.post('/bookings/:id/payment-attempt',requireAuth,async(req:Authed,res,next)=
     payment:{...config,amount:amountPaise/100,amountPaise,payableAmountStr:(amountPaise/100).toFixed(2),baseAmountPaise:attempt?.baseAmountPaise??null,uniqueOffsetPaise:attempt?.uniqueOffsetPaise??0,qrUri,
       intentUri:qrUri,intentUriNoAmount:upiQ?.upiUriNoAmount??null,upiUri:qrUri,upiUriNoAmount:upiQ?.upiUriNoAmount??null,
       withAmountQuery:upiQ?.withAmountQuery??null,withoutAmountQuery:upiQ?.withoutAmountQuery??null,
-      staticQr:config.staticQr,merchantQrAsset:config.merchantQrAsset,gateway:publicRazorpay(parlor)},
+      staticQr:config.staticQr,merchantQrAsset:config.merchantQrAsset,gateway:publicGateway(parlor)},
     serverNow:new Date().toISOString()});
 }catch(e){next(e)}});
 api.get('/bookings/:id/payment-status',requireAuth,async(req:Authed,res,next)=>{try{
