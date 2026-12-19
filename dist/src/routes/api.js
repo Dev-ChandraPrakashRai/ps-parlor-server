@@ -519,7 +519,7 @@ exports.api.post('/bookings/:id/payment-attempt', auth_1.requireAuth, async (req
             // tr sirf verified merchant mode me; personal Navi manual QR par nahi.
             ...(config.intentSupported ? { tr: b.code } : {}) }) : null;
         ok(res, { attempt, booking: (0, payment_service_1.bookingSummary)(b),
-            payment: { ...config, amount: amountPaise / 100, amountPaise, qrUri,
+            payment: { ...config, amount: amountPaise / 100, amountPaise, payableAmountStr: (amountPaise / 100).toFixed(2), baseAmountPaise: attempt?.baseAmountPaise ?? null, uniqueOffsetPaise: attempt?.uniqueOffsetPaise ?? 0, qrUri,
                 intentUri: qrUri, // owner flow: app shortcuts har mode me; manual personal par tr nahi, QR safest
                 staticQr: config.staticQr, merchantQrAsset: config.merchantQrAsset, gateway: (0, gateway_service_1.publicRazorpay)(parlor) },
             serverNow: new Date().toISOString() });
@@ -550,8 +550,10 @@ exports.api.post('/bookings/:id/upi-paid', auth_1.requireAuth, async (req, res, 
         if (!b)
             return res.status(404).json({ error: 'NOT_FOUND' });
         const parlor = await models_1.Parlor.findOne();
-        const { attempt, idempotent } = await (0, payment_service_1.claimUpiPayment)(b, parlor, req.body?.transactionReference);
-        ok(res, { ...b.toObject(), attempt, idempotent });
+        const { attempt, idempotent } = await (0, payment_service_1.claimUpiPayment)(b, parlor, req.body?.transactionReference, new Date(), req.body?.utrLast4);
+        const auto = await (0, connect_service_1.tryTwoSidedAutoConfirm)({ bookingId: b._id }).catch(() => null);
+        const fresh = auto?.confirmed ? await models_1.Booking.findById(b._id) : b;
+        ok(res, { ...fresh.toObject(), attempt, idempotent, autoConfirmed: !!auto?.confirmed, autoConfirmReason: auto?.reason || null });
     }
     catch (e) {
         next(e);

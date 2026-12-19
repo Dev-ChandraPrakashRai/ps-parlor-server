@@ -61,6 +61,7 @@ export interface ResolvedPaymentConfig{
   intentSupported:boolean;
   merchantQrAsset:string|null;
   staticQr:boolean;
+  autoConfirmMode:'BOTH_SIDES'|'OBSERVER_ONLY'|'MANUAL_ONLY';
   updatedAt:Date|null;
 }
 
@@ -83,6 +84,7 @@ export function resolvePaymentConfig(parlor:any):ResolvedPaymentConfig{
     intentSupported:paymentMode==='merchant_intent'&&merchantIntentEnabled&&verifiedMerchantConfiguration,
     merchantQrAsset,
     staticQr:!!merchantQrAsset,
+    autoConfirmMode:['BOTH_SIDES','OBSERVER_ONLY','MANUAL_ONLY'].includes(cfg.autoConfirmMode)?cfg.autoConfirmMode:'BOTH_SIDES',
     updatedAt:cfg.updatedAt?new Date(cfg.updatedAt):null,
   };
 }
@@ -160,6 +162,11 @@ export function mergePaymentConfig(existing:any,input:any):any{
       next.merchantQrAsset=v.asset; next.merchantQrMime=v.mime;
     }
   }
+  if(input.autoConfirmMode!==undefined){
+    if(!['BOTH_SIDES','OBSERVER_ONLY','MANUAL_ONLY'].includes(input.autoConfirmMode))
+      throw paymentErr(400,'INVALID_AUTO_CONFIRM_MODE',"autoConfirmMode must be BOTH_SIDES, OBSERVER_ONLY or MANUAL_ONLY");
+    next.autoConfirmMode=input.autoConfirmMode;
+  }
   mergeGatewayConfig(next,input,paymentErr); // optional gateway, band default
   next.paymentMode=next.paymentMode||'manual_qr';
   next.merchantIntentEnabled=!!next.merchantIntentEnabled;
@@ -234,13 +241,29 @@ export async function attachGatewayToAttempt(attempt:any,booking:any,
   }
 }
 
+// Unique paise allocator: payable = base + offset(1..99), offset unused by
+// any other active pending attempt with same base. Single DO serializes
+// requests, so check-then-create cannot race another allocator here.
+// Exhausted (99 concurrent same-base) -> offset 0, manual admin verify.
+export async function allocateUniquePaise(baseAmountPaise:number,now=new Date()):Promise<number>{
+  const active:any[]=await PaymentAttempt.find({
+    baseAmountPaise,status:{$in:['awaiting_payment','verification_pending','reconciliation_required']},
+    $or:[{expiresAt:{$gt:now}},{claimedAt:{$exists:true,$ne:null}}],
+  }).select('uniqueOffsetPaise').lean();
+  const used=new Set(active.map(a=>a.uniqueOffsetPaise).filter((n:any)=>n>=1&&n<=99));
+  for(let i=1;i<=99;i++) if(!used.has(i)) return i;
+  return 0;
+}
 async function createAttempt(booking:any,config:ResolvedPaymentConfig,now=new Date(),
   provider?:PaymentProvider,attachGateway=true){
   const attemptId=new Types.ObjectId();
+  const baseAmountPaise=amountPaiseOf(booking);
+  const uniqueOffsetPaise=await allocateUniquePaise(baseAmountPaise,now);
   const attempt:any=await PaymentAttempt.create({
     _id:attemptId,
     bookingId:booking._id,customerId:booking.userId,
-    amountPaise:amountPaiseOf(booking),
+    amountPaise:baseAmountPaise+uniqueOffsetPaise,
+    baseAmountPaise,uniqueOffsetPaise,
     recipientVpaSnapshot:config.recipientVpa||undefined,
     receivingAccountId:config.recipientVpa&&/navi/i.test(config.recipientVpa)?'navi':(config.recipientVpa||undefined),
     recipientNameSnapshot:config.registeredName||undefined,
@@ -323,11 +346,14 @@ export function normalizeUtr(raw:any):string{
 // same booking stays idempotently re-claimable (purane claims break nahi).
 export const isValidUtr=(utr:string):boolean=>/^\d{12}$/.test(String(utr||''));
 
-export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new Date()){
+export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new Date(),utrLast4Raw?:any){
   // UTR OPTIONAL hai: user sirf "Maine Payment Kar Diya" dabata hai, admin
   // bank/UPI app me paisa check karke Mark Paid karta hai. UTR diya ho to
   // format + duplicate guard lagta hai, na diya ho to claim bina reference ke.
   const utr=normalizeUtr(utrRaw);
+  const utrLast4=String(utrLast4Raw||'').replace(/\D/g,'');
+  if(utrLast4&&!/^\d{4}$/.test(utrLast4))
+    throw paymentErr(400,'INVALID_UTR_LAST4','UTR ke last 4 digit hi daalo');
   const existing:any=await latestAttempt(booking._id);
   const legacySameRef=!!utr&&(existing?.transactionReference===utr||booking.paymentReference===utr);
   if(utr&&!isValidUtr(utr)&&!legacySameRef)
@@ -336,8 +362,10 @@ export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new 
   // dobara dabane se duplicate claim/notification nahi banta.
   if(booking.paymentClaimedAt&&existing&&
      ['verification_pending','reconciliation_required','verified'].includes(existing.status)&&
-     (!utr||existing.transactionReference===utr||!existing.transactionReference))
+     (!utr||existing.transactionReference===utr||!existing.transactionReference)){
+    if(utrLast4&&existing.userUtrLast4!==utrLast4){existing.userUtrLast4=utrLast4;await existing.save();booking.userUtrLast4=utrLast4;await booking.save();}
     return {booking,attempt:existing,idempotent:true};
+  }
 
   if(booking.paymentStatus==='paid')
     throw paymentErr(400,'ALREADY_PAID',`Booking ${booking.code} is already paid`);
@@ -370,6 +398,7 @@ export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new 
   if(['expired','payment_failed','cancelled'].includes(booking.status)) late=true;
 
   if(utr) attempt.transactionReference=utr;
+  if(utrLast4) attempt.userUtrLast4=utrLast4;
   attempt.claimedAt=now;
   attempt.status=late?'reconciliation_required':'verification_pending';
   attempt.verificationStatus='verification_pending';
@@ -377,6 +406,7 @@ export async function claimUpiPayment(booking:any,parlor:any,utrRaw:any,now=new 
   await attempt.save();
 
   booking.paymentMethod='upi';
+  if(utrLast4) booking.userUtrLast4=utrLast4;
   if(utr) booking.paymentReference=utr;
   booking.paymentClaimedAt=now;
   if(late){

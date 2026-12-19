@@ -5,7 +5,7 @@ import {requireAuth,Authed} from '../middleware/auth'; import {accessToken,refre
 import {slotsFor,createHold,stationsAvailability,flexibleAvailability} from '../services/availability.service'; import {createBookingFromHold,validateCoupon,cancelBooking,reschedule,verifyRazorpaySignature,quoteBooking} from '../services/booking.service'; import {notify} from '../services/notification.service'; import {toMinutes} from '../utils/time'; import {listExperiences} from '../services/experience.service'; import {dbSlugFor,validatePlayerCount} from '../config/experiences';
 import {findOrCreateEmailUser,normalizeEmail} from '../services/google-user.service';
 import {isValidWalkinCode} from '../services/walkin.service';
-import {notifyAdminPush} from '../services/push.service'; import {paymentDetectedFor} from '../services/connect.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
+import {notifyAdminPush} from '../services/push.service'; import {paymentDetectedFor,tryTwoSidedAutoConfirm} from '../services/connect.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
 import {buildUpiUri,resolvePaymentConfig,getOrCreatePaymentAttempt,paymentStatusFor,claimUpiPayment,bookingSummary,amountPaiseOf,verifyPayment} from '../services/payment.service';
 import {razorpayConfig,publicRazorpay,createRazorpayOrder,fetchRazorpayPayment,verifyRazorpayCheckout} from '../services/gateway.service';
 export const api=Router(); const ok=(res:any,d:any)=>res.json({data:d});
@@ -178,7 +178,7 @@ api.post('/bookings/:id/payment-attempt',requireAuth,async(req:Authed,res,next)=
     // tr sirf verified merchant mode me; personal Navi manual QR par nahi.
     ...(config.intentSupported?{tr:b.code}:{})}):null;
   ok(res,{attempt,booking:bookingSummary(b),
-    payment:{...config,amount:amountPaise/100,amountPaise,qrUri,
+    payment:{...config,amount:amountPaise/100,amountPaise,payableAmountStr:(amountPaise/100).toFixed(2),baseAmountPaise:attempt?.baseAmountPaise??null,uniqueOffsetPaise:attempt?.uniqueOffsetPaise??0,qrUri,
       intentUri:qrUri, // owner flow: app shortcuts har mode me; manual personal par tr nahi, QR safest
       staticQr:config.staticQr,merchantQrAsset:config.merchantQrAsset,gateway:publicRazorpay(parlor)},
     serverNow:new Date().toISOString()});
@@ -197,8 +197,10 @@ api.post('/bookings/:id/upi-paid',requireAuth,async(req:Authed,res,next)=>{try{
   const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id});
   if(!b) return res.status(404).json({error:'NOT_FOUND'});
   const parlor:any=await Parlor.findOne();
-  const {attempt,idempotent}=await claimUpiPayment(b,parlor,req.body?.transactionReference);
-  ok(res,{...b.toObject(),attempt,idempotent});
+  const {attempt,idempotent}=await claimUpiPayment(b,parlor,req.body?.transactionReference,new Date(),req.body?.utrLast4);
+  const auto:any=await tryTwoSidedAutoConfirm({bookingId:b._id}).catch(()=>null);
+  const fresh:any=auto?.confirmed?await Booking.findById(b._id):b;
+  ok(res,{...fresh.toObject(),attempt,idempotent,autoConfirmed:!!auto?.confirmed,autoConfirmReason:auto?.reason||null});
 }catch(e){next(e)}});
 api.get('/payments/:id',requireAuth,async(req,res,next)=>{try{ ok(res,await Payment.findById(req.params.id)); }catch(e){next(e)}});
 api.get('/notifications',requireAuth,async(req:Authed,res,next)=>{try{ ok(res,await Notification.find({userId:req.user!.id}).sort({createdAt:-1}).limit(100)); }catch(e){next(e)}});

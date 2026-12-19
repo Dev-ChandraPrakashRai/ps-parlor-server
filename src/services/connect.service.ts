@@ -502,6 +502,13 @@ export async function ingestEvidence(input:EvidenceInput,device:any|null,
     device.lastEvidenceAt=new Date();device.lastSeenAt=new Date();
     await device.save().catch(()=>{});
   }
+  // Two-sided unique-paise auto-confirm try (exact payable + claim + signed
+  // credit). Duplicate/reversal kabhi auto-confirm nahi karte.
+  if(matchStatus!=='DUPLICATE_EVIDENCE'&&!(classification&&classification!=='INCOMING')){
+    const auto:any=await tryTwoSidedAutoConfirm({observationId:obs._id}).catch((e:any)=>{console.error('two-sided auto-confirm failed',e);return null;});
+    if(auto?.confirmed){ obs=await PaymentObservation.findById(obs._id); return{observation:obs,duplicate:false}; }
+    if(auto?.needsReview){ obs=await PaymentObservation.findById(obs._id); matchStatus=obs.matchStatus; }
+  }
   // Every non-duplicate observation gets a reconciliation case + durable
   // admin alert (matched ones await admin verification; unmatched/ambiguous
   // await a human decision). Duplicates are recorded silently.
@@ -545,6 +552,89 @@ export async function paymentDetectedFor(booking:any){
     detectedAt:obs?.receivedAt||booking.paymentEvidenceDetectedAt||null,
     detectionStatus:obs?.matchStatus||booking.paymentEvidenceStatus||null,
   };
+}
+
+
+// ── two-sided unique-paise auto-confirm ─────────────────────────────────────
+// Auto-confirm ONLY when: exact payable paise (base+unique offset) credit
+// from signed observer + (BOTH_SIDES: customer claim bhi) + time window +
+// UTR last4 match (dono ho to) + exactly one candidate. Warna NEEDS_REVIEW
+// (REVIEW_REQUIRED) admin popup. MANUAL_ONLY me kabhi auto nahi.
+export async function tryTwoSidedAutoConfirm(opts:{bookingId?:any;observationId?:any}={}){
+  const parlor:any=await Parlor.findOne();
+  const mode=parlor?resolvePaymentConfig(parlor).autoConfirmMode:'BOTH_SIDES';
+  if(mode==='MANUAL_ONLY') return{confirmed:false,reason:'manual_only',mode};
+  const attemptQuery:any={status:{$in:['awaiting_payment','verification_pending']},
+    uniqueOffsetPaise:{$gte:1,$lte:99}};
+  if(opts.bookingId) attemptQuery.bookingId=opts.bookingId;
+  const attempts:any[]=await PaymentAttempt.find(attemptQuery).sort({createdAt:1}).limit(50);
+  for(const attempt of attempts){
+    const booking:any=await Booking.findById(attempt.bookingId);
+    if(!booking||booking.paymentStatus==='paid') continue;
+    if(!['pending','confirmed'].includes(booking.status)) continue;
+    const claimed=!!(attempt.claimedAt||booking.paymentClaimedAt);
+    if(mode==='BOTH_SIDES'&&!claimed) continue;
+    // exactly one active attempt with this payable amount
+    const samePayable=await PaymentAttempt.countDocuments({
+      amountPaise:attempt.amountPaise,status:{$in:['awaiting_payment','verification_pending']},
+      _id:{$ne:attempt._id}});
+    const obsQuery:any={amountPaise:attempt.amountPaise,
+      matchStatus:{$in:['POSSIBLE_MATCH','EVIDENCE_MATCHED','UNMATCHED','REVIEW_REQUIRED']},
+      consumedAt:null};
+    if(opts.observationId) obsQuery._id=opts.observationId;
+    const observations:any[]=await PaymentObservation.find(obsQuery).sort({observedAt:1}).limit(10);
+    for(const obs of observations){
+      const observedMs=new Date(obs.observedAt).getTime();
+      const startMs=new Date(attempt.createdAt).getTime()-30000;
+      const endMs=(attempt.expiresAt?new Date(attempt.expiresAt).getTime():startMs)+120000;
+      if(observedMs<startMs||observedMs>endMs) continue;
+      // receiving account must agree when observation carries exact VPA
+      if(obs.receivingAccount&&attempt.recipientVpaSnapshot&&
+         obs.receivingAccount.toLowerCase()!==String(attempt.recipientVpaSnapshot).toLowerCase()) continue;
+      const last4=attempt.userUtrLast4||booking.userUtrLast4;
+      const utrMismatch=!!(last4&&obs.reference&&String(obs.reference).slice(-4)!==String(last4));
+      if(samePayable>0||utrMismatch){
+        obs.matchStatus='REVIEW_REQUIRED';
+        obs.reasons=[...(obs.reasons||[]),samePayable>0
+          ?'NEEDS_REVIEW: multiple active bookings same payable amount'
+          :'NEEDS_REVIEW: UTR last4 mismatch'];
+        obs.candidateAttemptIds=[attempt._id];obs.candidateBookingIds=[booking._id];
+        await obs.save();
+        await PaymentReconciliationCase.findOneAndUpdate({observationId:obs._id},
+          {$set:{matchStatus:'REVIEW_REQUIRED',status:'OPEN',amountPaise:obs.amountPaise,
+            reference:obs.reference,candidateAttemptIds:[attempt._id],
+            candidateBookingIds:[booking._id],selectedAttemptId:attempt._id,
+            selectedBookingId:booking._id,alertedAt:new Date()}},
+          {upsert:true}).catch(()=>{});
+        try{await AdminAlert.create({type:'connect_evidence',
+          title:`Payment NEEDS REVIEW ₹${(obs.amountPaise/100).toFixed(2)}`,
+          body:`${booking.code} · ${utrMismatch?'UTR last4 mismatch':'multiple match'} — admin check karo`,
+          severity:'warning',dedupeKey:`needs-review-${obs._id}-${booking._id}`,
+          observationId:obs._id,bookingId:booking._id,attemptId:attempt._id});}catch(e:any){if(e?.code!==11000)console.error(e);}
+        notifyAdminPush({title:'Payment needs review',body:`${booking.code} · ₹${(obs.amountPaise/100).toFixed(2)}`,url:'/admin/',tag:`review-${obs._id}`});
+        return{confirmed:false,reason:utrMismatch?'utr_last4_mismatch':'ambiguous',mode,needsReview:true};
+      }
+      const by=mode==='BOTH_SIDES'?'AUTO_BOTH_SIDES':'AUTO_OBSERVER_ONLY';
+      attempt.autoConfirmedBy=by;booking.autoConfirmedBy=by;
+      if(obs.reference&&!attempt.transactionReference) attempt.transactionReference=obs.reference;
+      await verifyPayment(booking,attempt,{verifiedBy:by});
+      obs.matchStatus='EVIDENCE_MATCHED';obs.matchedAttemptId=attempt._id;
+      obs.matchedBookingId=booking._id;obs.consumedAt=new Date();
+      obs.autoConfirmedBookingCode=booking.code;
+      obs.reasons=[...(obs.reasons||[]),`auto-confirmed ${by}: exact unique paise + ${claimed?'customer claim + ':''}signed observer credit`];
+      await obs.save();
+      await PaymentReconciliationCase.findOneAndUpdate({observationId:obs._id},
+        {$set:{matchStatus:'EVIDENCE_MATCHED',status:'RESOLVED',resolution:by,
+          selectedAttemptId:attempt._id,selectedBookingId:booking._id,
+          resolvedBy:by,resolvedAt:new Date()}},{upsert:true}).catch(()=>{});
+      await Booking.updateOne({_id:booking._id},{$set:{autoConfirmedBy:by,
+        paymentEvidenceDetectedAt:new Date(),paymentEvidenceStatus:'EVIDENCE_MATCHED',
+        paymentEvidenceObservationId:obs._id}});
+      notifyAdminPush({title:'Payment auto-confirm ho gaya',body:`${booking.code} · ₹${(obs.amountPaise/100).toFixed(2)} · ${by}`,url:'/admin/',tag:`auto-${booking._id}`});
+      return{confirmed:true,mode,by,bookingId:String(booking._id),code:booking.code,observationId:String(obs._id)};
+    }
+  }
+  return{confirmed:false,reason:'no_match',mode};
 }
 
 // ── admin reconcile ─────────────────────────────────────────────────────────
@@ -666,6 +756,8 @@ export async function connectHealth(){
   return{
     serverTime:new Date().toISOString(),
     pairingGated:true, // no device registers without an admin pairing code
+    autoConfirmMode:(await Parlor.findOne().then((p:any)=>p?resolvePaymentConfig(p).autoConfirmMode:'BOTH_SIDES').catch(()=>'BOTH_SIDES')),
+    observerOnline:(await ObserverDevice.find({status:'active'}).then((ds:any[])=>ds.some((d:any)=>d.lastHeartbeatAt&&Date.now()-new Date(d.lastHeartbeatAt).getTime()<90000)).catch(()=>false)),
     devices:{total:devices.length,active:active.length,
       revoked:devices.length-active.length,
       online:active.filter((d:any)=>d.lastSeenAt&&

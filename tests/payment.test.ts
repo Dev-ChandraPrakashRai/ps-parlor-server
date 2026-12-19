@@ -131,7 +131,7 @@ describe('payment attempt flow (in-memory Mongo)',()=>{
       const r1=await getOrCreatePaymentAttempt(b,parlor);
       expect(r1.expired).toBe(false);
       expect(r1.attempt.status).toBe('awaiting_payment');
-      expect(r1.attempt.amountPaise).toBe(5000);
+      expect(r1.attempt.baseAmountPaise).toBe(5000); expect(r1.attempt.amountPaise).toBe(5000+r1.attempt.uniqueOffsetPaise);
       expect(r1.attempt.recipientVpaSnapshot).toBe('chandrarai655@naviaxis');
       expect(new Date(r1.attempt.expiresAt).getTime()-Date.now()).toBeGreaterThan(9*60*1000);
       const r2=await getOrCreatePaymentAttempt(b,parlor);
