@@ -14,7 +14,8 @@ const paymentConfigSchema = new mongoose_1.Schema({
     paymentMode: { type: String, enum: ['manual_qr', 'merchant_intent'], default: 'manual_qr' },
     recipientVpa: String,
     registeredName: String,
-    merchantQrAsset: String, // data URL (png/jpeg/svg), admin-uploaded static QR
+    merchantQrAsset: String,
+    merchantMcc: String, // genuine 4-digit mc from merchant QR only; personal QR = unset // data URL (png/jpeg/svg), admin-uploaded static QR
     merchantQrMime: String,
     merchantIntentEnabled: { type: Boolean, default: false },
     providerName: String,

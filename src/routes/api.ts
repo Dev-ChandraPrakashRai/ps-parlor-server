@@ -6,7 +6,7 @@ import {slotsFor,createHold,stationsAvailability,flexibleAvailability} from '../
 import {findOrCreateEmailUser,normalizeEmail} from '../services/google-user.service';
 import {isValidWalkinCode} from '../services/walkin.service';
 import {notifyAdminPush} from '../services/push.service'; import {paymentDetectedFor,tryTwoSidedAutoConfirm} from '../services/connect.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
-import {buildUpiUri,resolvePaymentConfig,getOrCreatePaymentAttempt,paymentStatusFor,claimUpiPayment,bookingSummary,amountPaiseOf,verifyPayment} from '../services/payment.service';
+import {buildUpiUri,buildUpiQueries,resolvePaymentConfig,getOrCreatePaymentAttempt,paymentStatusFor,claimUpiPayment,bookingSummary,amountPaiseOf,verifyPayment} from '../services/payment.service';
 import {razorpayConfig,publicRazorpay,createRazorpayOrder,fetchRazorpayPayment,verifyRazorpayCheckout} from '../services/gateway.service';
 export const api=Router(); const ok=(res:any,d:any)=>res.json({data:d});
 const pub=(res:any,sec=60)=>res.set('Cache-Control',`public, max-age=${sec}, stale-while-revalidate=${sec*5}`);
@@ -149,7 +149,7 @@ api.post('/bookings/:id/razorpay-verify',requireAuth,async(req:Authed,res,next)=
 }catch(e){next(e)}});
 // ── UPI payment engine (manual QR + UTR claim; see PAYMENT-ENGINE.md) ──────
 // Personal recipient VPA => intent links unsupported (payer-app risk policy);
-// intentUri har mode me (app shortcuts); tr sirf verified merchant par.
+// intentUri har mode me; tr/url/orgid/sign kabhi nahi, mc sirf genuine QR wala.
 api.get('/payments/upi-details',async(_req,res,next)=>{try{
   const p:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc'); const cfg=resolvePaymentConfig(p);
   if(!cfg.recipientVpa) return res.status(503).json({error:'CONFIG_MISSING',message:'UPI ID is not set yet. Admin can set it in Admin > Settings.'});
@@ -168,18 +168,15 @@ api.post('/bookings/:id/payment-attempt',requireAuth,async(req:Authed,res,next)=
     message:'Payment window khatam ho gaya — slot release ho gaya hai. Agar payment ho gaya hai to UTR submit karo, parlor verify karega.',
     data:{attempt,booking:bookingSummary(b),serverNow:new Date().toISOString()}});
   const amountPaise=attempt?.amountPaise??amountPaiseOf(b);
-  const qrUri=(attempt?.recipientVpaSnapshot||config.recipientVpa)?buildUpiUri({pa:attempt?.recipientVpaSnapshot||config.recipientVpa,
-    // pn merchant QR payload se match rakho (Paytm merchant QR me pn=Paytm
-    // hai): naam mismatch par kuch payer apps intent/QR decline kar dete
-    // hain. Display naam (registeredName) page par alag se dikhta hai.
+  const upiQ=(attempt?.recipientVpaSnapshot||config.recipientVpa)?buildUpiQueries({pa:attempt?.recipientVpaSnapshot||config.recipientVpa,
     pn:(config.intentSupported&&config.providerName)?config.providerName
       :(attempt?.recipientNameSnapshot||config.registeredName||parlor?.name||'NOVYX'),
-    amountPaise,tn:b.code,
-    // tr sirf verified merchant mode me; personal Navi manual QR par nahi.
-    ...(config.intentSupported?{tr:b.code}:{})}):null;
+    amountPaise,tn:b.code,mc:config.merchantMcc}):null;
+  const qrUri=upiQ?.upiUri??null;
   ok(res,{attempt,booking:bookingSummary(b),
     payment:{...config,amount:amountPaise/100,amountPaise,payableAmountStr:(amountPaise/100).toFixed(2),baseAmountPaise:attempt?.baseAmountPaise??null,uniqueOffsetPaise:attempt?.uniqueOffsetPaise??0,qrUri,
-      intentUri:qrUri, // owner flow: app shortcuts har mode me; manual personal par tr nahi, QR safest
+      intentUri:qrUri,intentUriNoAmount:upiQ?.upiUriNoAmount??null,upiUri:qrUri,upiUriNoAmount:upiQ?.upiUriNoAmount??null,
+      withAmountQuery:upiQ?.withAmountQuery??null,withoutAmountQuery:upiQ?.withoutAmountQuery??null,
       staticQr:config.staticQr,merchantQrAsset:config.merchantQrAsset,gateway:publicRazorpay(parlor)},
     serverNow:new Date().toISOString()});
 }catch(e){next(e)}});

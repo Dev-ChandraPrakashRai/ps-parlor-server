@@ -29,26 +29,35 @@ export const paymentErr=(status:number,code:string,message:string)=>
   Object.assign(new Error(message),{status,code});
 
 // Centralized UPI URI builder — the ONLY place a upi://pay URI is built.
-// pa/pn/am/cu/tn always; tr (unique booking reference) ONLY when the caller
-// passes it for a verified merchant_intent config. NEVER mc/mid/orgid/sign:
-// merchant parameters must not be fabricated for a personal VPA (manual_qr
-// callers pass no tr, so the Navi personal QR payload stays clean).
-export function buildUpiUri(opts:{pa:string;pn:string;amountPaise:number;tn:string;tr?:string}):string{
+// Protocol 2 (risk-policy fix): tr/url/orgid/sign KABHI nahi — payer apps
+// unsigned merchant params par decline karte hain. mc SIRF tab jab genuine
+// merchant QR se aaya ho (config.merchantMcc, 4-digit); personal Navi QR me
+// mc nahi hai, isliye fake mc kabhi nahi lagta. tn alphanumeric booking code.
+export function cleanTn(tn:string):string{
+  return String(tn||'').replace(/[^A-Za-z0-9]/g,'').slice(0,35)||'NOVYX';
+}
+export function buildUpiQueries(opts:{pa:string;pn:string;amountPaise:number;tn:string;mc?:string|null}){
   const pa=String(opts.pa||'').trim();
   const pn=String(opts.pn||'').trim();
-  const tn=String(opts.tn||'').trim();
-  const tr=String(opts.tr||'').trim();
+  const tn=cleanTn(opts.tn);
+  const mc=/^\d{4}$/.test(String(opts.mc||'').trim())?String(opts.mc).trim():null;
   const amountPaise=Math.round(+opts.amountPaise);
   if(!pa) throw paymentErr(503,'CONFIG_MISSING','UPI ID is not set yet. Admin can set it in Admin > Settings.');
   if(!Number.isFinite(amountPaise)||amountPaise<=0)
     throw paymentErr(400,'INVALID_AMOUNT','amountPaise must be a positive integer');
   const am=(amountPaise/100).toFixed(2);
-  const params:[string,string][]=[['pa',pa],['pn',pn],['am',am],['cu','INR'],['tn',tn]];
-  if(tr) params.push(['tr',tr]);
-  // pa ka '@' encode mat karo: NPCI/Paytm QR payload me VPA seedha hota hai
-  // (pa=paytm.s4fqh7j@pty); %40 wala VPA kuch payer apps decline kar dete hain.
-  return 'upi://pay?'+params.map(([k,v])=>
-    `${k}=${k==='pa'?encodeURIComponent(v).replace(/%40/gi,'@'):encodeURIComponent(v)}`).join('&');
+  // pa ka '@' encode mat karo: NPCI/Paytm QR payload me VPA seedha hota hai;
+  // %40 wala VPA kuch payer apps decline kar dete hain.
+  const enc=(k:string,v:string)=>`${k}=${k==='pa'?encodeURIComponent(v).replace(/%40/gi,'@'):encodeURIComponent(v)}`;
+  const base:[string,string][]=[['pa',pa],['pn',pn]];
+  if(mc) base.push(['mc',mc]);
+  const withAmountQuery=[...base,['am',am],['cu','INR'],['tn',tn]].map(([k,v])=>enc(k,v)).join('&');
+  const withoutAmountQuery=[...base,['cu','INR'],['tn',tn]].map(([k,v])=>enc(k,v)).join('&');
+  return {withAmountQuery,withoutAmountQuery,
+    upiUri:'upi://pay?'+withAmountQuery,upiUriNoAmount:'upi://pay?'+withoutAmountQuery};
+}
+export function buildUpiUri(opts:{pa:string;pn:string;amountPaise:number;tn:string;mc?:string|null}):string{
+  return buildUpiQueries(opts).upiUri;
 }
 
 export interface ResolvedPaymentConfig{
@@ -60,6 +69,7 @@ export interface ResolvedPaymentConfig{
   verifiedMerchantConfiguration:boolean;
   intentSupported:boolean;
   merchantQrAsset:string|null;
+  merchantMcc:string|null;
   staticQr:boolean;
   autoConfirmMode:'BOTH_SIDES'|'OBSERVER_ONLY'|'MANUAL_ONLY';
   updatedAt:Date|null;
@@ -83,6 +93,7 @@ export function resolvePaymentConfig(parlor:any):ResolvedPaymentConfig{
     // Intent links ONLY for a verified merchant setup — all three gates.
     intentSupported:paymentMode==='merchant_intent'&&merchantIntentEnabled&&verifiedMerchantConfiguration,
     merchantQrAsset,
+    merchantMcc:/^\d{4}$/.test(String(cfg.merchantMcc||''))?String(cfg.merchantMcc):null,
     staticQr:!!merchantQrAsset,
     autoConfirmMode:['BOTH_SIDES','OBSERVER_ONLY','MANUAL_ONLY'].includes(cfg.autoConfirmMode)?cfg.autoConfirmMode:'BOTH_SIDES',
     updatedAt:cfg.updatedAt?new Date(cfg.updatedAt):null,
@@ -150,8 +161,10 @@ export function mergePaymentConfig(existing:any,input:any):any{
       throw paymentErr(400,'INVALID_PAYMENT_MODE',"paymentMode must be 'manual_qr' or 'merchant_intent'");
     next.paymentMode=input.paymentMode;
   }
-  for(const k of ['recipientVpa','registeredName','providerName'])
+  for(const k of ['recipientVpa','registeredName','providerName','merchantMcc'])
     if(input[k]!==undefined) next[k]=input[k]==null?undefined:String(input[k]).trim()||undefined;
+  if(next.merchantMcc!==undefined&&!/^\d{4}$/.test(next.merchantMcc))
+    throw paymentErr(400,'INVALID_MCC','merchantMcc must be the genuine 4-digit mc from the merchant QR');
   for(const k of ['merchantIntentEnabled','verifiedMerchantConfiguration'])
     if(input[k]!==undefined) next[k]=!!input[k];
   if(input.merchantQrAsset!==undefined){

@@ -480,7 +480,7 @@ exports.api.post('/bookings/:id/razorpay-verify', auth_1.requireAuth, async (req
 });
 // ── UPI payment engine (manual QR + UTR claim; see PAYMENT-ENGINE.md) ──────
 // Personal recipient VPA => intent links unsupported (payer-app risk policy);
-// intentUri har mode me (app shortcuts); tr sirf verified merchant par.
+// intentUri har mode me; tr/url/orgid/sign kabhi nahi, mc sirf genuine QR wala.
 exports.api.get('/payments/upi-details', async (_req, res, next) => {
     try {
         const p = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
@@ -509,18 +509,15 @@ exports.api.post('/bookings/:id/payment-attempt', auth_1.requireAuth, async (req
                 message: 'Payment window khatam ho gaya — slot release ho gaya hai. Agar payment ho gaya hai to UTR submit karo, parlor verify karega.',
                 data: { attempt, booking: (0, payment_service_1.bookingSummary)(b), serverNow: new Date().toISOString() } });
         const amountPaise = attempt?.amountPaise ?? (0, payment_service_1.amountPaiseOf)(b);
-        const qrUri = (attempt?.recipientVpaSnapshot || config.recipientVpa) ? (0, payment_service_1.buildUpiUri)({ pa: attempt?.recipientVpaSnapshot || config.recipientVpa,
-            // pn merchant QR payload se match rakho (Paytm merchant QR me pn=Paytm
-            // hai): naam mismatch par kuch payer apps intent/QR decline kar dete
-            // hain. Display naam (registeredName) page par alag se dikhta hai.
+        const upiQ = (attempt?.recipientVpaSnapshot || config.recipientVpa) ? (0, payment_service_1.buildUpiQueries)({ pa: attempt?.recipientVpaSnapshot || config.recipientVpa,
             pn: (config.intentSupported && config.providerName) ? config.providerName
                 : (attempt?.recipientNameSnapshot || config.registeredName || parlor?.name || 'NOVYX'),
-            amountPaise, tn: b.code,
-            // tr sirf verified merchant mode me; personal Navi manual QR par nahi.
-            ...(config.intentSupported ? { tr: b.code } : {}) }) : null;
+            amountPaise, tn: b.code, mc: config.merchantMcc }) : null;
+        const qrUri = upiQ?.upiUri ?? null;
         ok(res, { attempt, booking: (0, payment_service_1.bookingSummary)(b),
             payment: { ...config, amount: amountPaise / 100, amountPaise, payableAmountStr: (amountPaise / 100).toFixed(2), baseAmountPaise: attempt?.baseAmountPaise ?? null, uniqueOffsetPaise: attempt?.uniqueOffsetPaise ?? 0, qrUri,
-                intentUri: qrUri, // owner flow: app shortcuts har mode me; manual personal par tr nahi, QR safest
+                intentUri: qrUri, intentUriNoAmount: upiQ?.upiUriNoAmount ?? null, upiUri: qrUri, upiUriNoAmount: upiQ?.upiUriNoAmount ?? null,
+                withAmountQuery: upiQ?.withAmountQuery ?? null, withoutAmountQuery: upiQ?.withoutAmountQuery ?? null,
                 staticQr: config.staticQr, merchantQrAsset: config.merchantQrAsset, gateway: (0, gateway_service_1.publicRazorpay)(parlor) },
             serverNow: new Date().toISOString() });
     }

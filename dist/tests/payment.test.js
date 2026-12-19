@@ -41,7 +41,7 @@ const models_1 = require("../src/models");
 (0, vitest_1.describe)('buildUpiUri', () => {
     (0, vitest_1.it)('builds pa/pn/am/cu/tn with exactly 2 decimals from integer paise', () => {
         (0, vitest_1.expect)((0, payment_service_1.buildUpiUri)({ pa: 'chandrarai655@naviaxis', pn: 'CHANDRA PRAKASH RAI', amountPaise: 48000, tn: 'PSB123' }))
-            .toBe('upi://pay?pa=chandrarai655%40naviaxis&pn=CHANDRA%20PRAKASH%20RAI&am=480.00&cu=INR&tn=PSB123');
+            .toBe('upi://pay?pa=chandrarai655@naviaxis&pn=CHANDRA%20PRAKASH%20RAI&am=480.00&cu=INR&tn=PSB123');
         (0, vitest_1.expect)((0, payment_service_1.buildUpiUri)({ pa: 'a@okhdfc', pn: 'A', amountPaise: 5050, tn: 'X' })).toContain('am=50.50');
         (0, vitest_1.expect)((0, payment_service_1.buildUpiUri)({ pa: 'a@okhdfc', pn: 'A', amountPaise: 1, tn: 'X' })).toContain('am=0.01');
         (0, vitest_1.expect)((0, payment_service_1.buildUpiUri)({ pa: 'a@okhdfc', pn: 'A', amountPaise: 99999, tn: 'X' })).toContain('am=999.99');
@@ -49,7 +49,7 @@ const models_1 = require("../src/models");
     (0, vitest_1.it)('encodeURIComponent-escapes every value (no & or = injection)', () => {
         const uri = (0, payment_service_1.buildUpiUri)({ pa: 'a@b', pn: 'A&B=C D', amountPaise: 100, tn: 'PSB&mc=1234' });
         (0, vitest_1.expect)(uri).toContain('pn=A%26B%3DC%20D');
-        (0, vitest_1.expect)(uri).toContain('tn=PSB%26mc%3D1234');
+        (0, vitest_1.expect)(uri).toContain('tn=PSBmc1234'); // tn alphanumeric only
         (0, vitest_1.expect)(uri.split('&')).toHaveLength(5);
     });
     (0, vitest_1.it)('never emits merchant parameters mc/mid/tr/orgid/sign', () => {
@@ -63,12 +63,26 @@ const models_1 = require("../src/models");
         // Owner standee QR decoded payload: upi://pay?pa=paytmqr6igwx2@ptys&pn=Paytm
         // (no mc/tr/mid in the authorized payload — none may be added).
         const uri = (0, payment_service_1.buildUpiUri)({ pa: 'paytmqr6igwx2@ptys', pn: 'Paytm', amountPaise: 100, tn: 'PSBTEST1' });
-        (0, vitest_1.expect)(uri).toBe('upi://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSBTEST1');
+        (0, vitest_1.expect)(uri).toBe('upi://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSBTEST1');
     });
-    (0, vitest_1.it)('tr only when caller passes it (merchant mode), encoded', () => {
-        const uri = (0, payment_service_1.buildUpiUri)({ pa: 'paytm.s4vfz7k@pty', pn: 'Chandra Prakash Rai', amountPaise: 7000, tn: 'PSB123456', tr: 'PSB123456' });
-        (0, vitest_1.expect)(uri).toBe('upi://pay?pa=paytm.s4vfz7k%40pty&pn=Chandra%20Prakash%20Rai&am=70.00&cu=INR&tn=PSB123456&tr=PSB123456');
-        (0, vitest_1.expect)((0, payment_service_1.buildUpiUri)({ pa: 'chandrarai655@naviaxis', pn: 'CHANDRA PRAKASH RAI', amountPaise: 7000, tn: 'PSB123456' })).not.toContain('tr=');
+    (0, vitest_1.it)('tr/url/orgid/sign kabhi nahi, mc sirf genuine 4-digit par', () => {
+        const uri = (0, payment_service_1.buildUpiUri)({ pa: 'paytm.s4vfz7k@pty', pn: 'Chandra Prakash Rai', amountPaise: 7003, tn: 'PSB123456' });
+        for (const k of ['tr=', 'url=', 'orgid=', 'sign=', 'mc='])
+            (0, vitest_1.expect)(uri).not.toContain(k);
+        const withMc = (0, payment_service_1.buildUpiUri)({ pa: 'shop@okaxis', pn: 'Shop', amountPaise: 7003, tn: 'PSB1', mc: '5411' });
+        (0, vitest_1.expect)(withMc).toContain('&mc=5411&am=70.03');
+        (0, vitest_1.expect)((0, payment_service_1.buildUpiUri)({ pa: 'a@b', pn: 'A', amountPaise: 100, tn: 'X', mc: 'fake' })).not.toContain('mc=');
+    });
+    (0, vitest_1.it)('withAmount + withoutAmount dono query/URI', () => {
+        const q = (0, payment_service_1.buildUpiQueries)({ pa: 'chandrarai655@naviaxis', pn: 'CHANDRA PRAKASH RAI', amountPaise: 107, tn: 'PSB-42' });
+        (0, vitest_1.expect)(q.withAmountQuery).toBe('pa=chandrarai655@naviaxis&pn=CHANDRA%20PRAKASH%20RAI&am=1.07&cu=INR&tn=PSB42');
+        (0, vitest_1.expect)(q.withoutAmountQuery).toBe('pa=chandrarai655@naviaxis&pn=CHANDRA%20PRAKASH%20RAI&cu=INR&tn=PSB42');
+        (0, vitest_1.expect)(q.upiUri).toBe('upi://pay?' + q.withAmountQuery);
+        (0, vitest_1.expect)(q.upiUriNoAmount).toBe('upi://pay?' + q.withoutAmountQuery);
+        for (const k of ['tr=', 'mc=', 'orgid=', 'sign=']) {
+            (0, vitest_1.expect)(q.upiUri).not.toContain(k);
+            (0, vitest_1.expect)(q.upiUriNoAmount).not.toContain(k);
+        }
     });
     (0, vitest_1.it)('rejects missing VPA and non-positive amount', () => {
         (0, vitest_1.expect)(() => (0, payment_service_1.buildUpiUri)({ pa: '', pn: 'A', amountPaise: 100, tn: 'X' })).toThrowError(/UPI ID is not set/);
@@ -274,20 +288,20 @@ const upiApps_js_1 = require("../../user-app/src/upiApps.js");
 (0, vitest_1.describe)('UPI app selector URIs (merchant Paytm, ₹1 test)', () => {
     const uri = (0, payment_service_1.buildUpiUri)({ pa: 'paytmqr6igwx2@ptys', pn: 'Paytm', amountPaise: 100, tn: 'PSB123456' });
     (0, vitest_1.it)('generic chooser payload exact', () => {
-        (0, vitest_1.expect)(uri).toBe('upi://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
+        (0, vitest_1.expect)(uri).toBe('upi://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
     });
     (0, vitest_1.it)('har app package intent me same payload + browser fallback', () => {
         (0, vitest_1.expect)(upiApps_js_1.UPI_APPS.map((a) => a.name)).toEqual(['GPay', 'PhonePe', 'Paytm', 'BHIM', 'Navi']);
         for (const app of upiApps_js_1.UPI_APPS) {
             const href = (0, upiApps_js_1.androidIntentUrl)(uri, app.pkg);
-            (0, vitest_1.expect)(href.startsWith('intent://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456#Intent;scheme=upi;package=' + app.pkg)).toBe(true);
+            (0, vitest_1.expect)(href.startsWith('intent://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456#Intent;scheme=upi;package=' + app.pkg)).toBe(true);
             (0, vitest_1.expect)(href).toContain('S.browser_fallback_url=' + encodeURIComponent(uri));
             (0, vitest_1.expect)(href.endsWith(';end')).toBe(true);
         }
     });
     (0, vitest_1.it)('app scheme variants payload nahi badalte', () => {
         const byName = Object.fromEntries(upiApps_js_1.UPI_APPS.map((a) => [a.name, a]));
-        (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.GPay)).toBe('tez://upi/pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
+        (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.GPay)).toBe('tez://upi/pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
         (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.PhonePe)).toContain('phonepe://pay?pa=');
         (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.Paytm)).toContain('paytmmp://pay?pa=');
         (0, vitest_1.expect)((0, upiApps_js_1.appSchemeUrl)(uri, byName.BHIM)).toContain('bhim://pay?pa=');

@@ -2,7 +2,7 @@ import {describe,it,expect,beforeAll,afterAll} from 'vitest';
 import mongoose,{Types} from 'mongoose';
 import {MongoMemoryServer} from 'mongodb-memory-server';
 import {
-  buildUpiUri,resolvePaymentConfig,mergePaymentConfig,validateMerchantQrAsset,
+  buildUpiUri,buildUpiQueries,resolvePaymentConfig,mergePaymentConfig,validateMerchantQrAsset,
   getOrCreatePaymentAttempt,claimUpiPayment,verifyPayment,rejectPayment,
   reconcilePayment,normalizeUtr,isValidUtr,
 } from '../src/services/payment.service';
@@ -11,7 +11,7 @@ import {Booking,Payment,PaymentAttempt} from '../src/models';
 describe('buildUpiUri',()=>{
   it('builds pa/pn/am/cu/tn with exactly 2 decimals from integer paise',()=>{
     expect(buildUpiUri({pa:'chandrarai655@naviaxis',pn:'CHANDRA PRAKASH RAI',amountPaise:48000,tn:'PSB123'}))
-      .toBe('upi://pay?pa=chandrarai655%40naviaxis&pn=CHANDRA%20PRAKASH%20RAI&am=480.00&cu=INR&tn=PSB123');
+      .toBe('upi://pay?pa=chandrarai655@naviaxis&pn=CHANDRA%20PRAKASH%20RAI&am=480.00&cu=INR&tn=PSB123');
     expect(buildUpiUri({pa:'a@okhdfc',pn:'A',amountPaise:5050,tn:'X'})).toContain('am=50.50');
     expect(buildUpiUri({pa:'a@okhdfc',pn:'A',amountPaise:1,tn:'X'})).toContain('am=0.01');
     expect(buildUpiUri({pa:'a@okhdfc',pn:'A',amountPaise:99999,tn:'X'})).toContain('am=999.99');
@@ -19,7 +19,7 @@ describe('buildUpiUri',()=>{
   it('encodeURIComponent-escapes every value (no & or = injection)',()=>{
     const uri=buildUpiUri({pa:'a@b',pn:'A&B=C D',amountPaise:100,tn:'PSB&mc=1234'});
     expect(uri).toContain('pn=A%26B%3DC%20D');
-    expect(uri).toContain('tn=PSB%26mc%3D1234');
+    expect(uri).toContain('tn=PSBmc1234'); // tn alphanumeric only
     expect(uri.split('&')).toHaveLength(5);
   });
   it('never emits merchant parameters mc/mid/tr/orgid/sign',()=>{
@@ -32,12 +32,22 @@ describe('buildUpiUri',()=>{
     // Owner standee QR decoded payload: upi://pay?pa=paytmqr6igwx2@ptys&pn=Paytm
     // (no mc/tr/mid in the authorized payload — none may be added).
     const uri=buildUpiUri({pa:'paytmqr6igwx2@ptys',pn:'Paytm',amountPaise:100,tn:'PSBTEST1'});
-    expect(uri).toBe('upi://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSBTEST1');
+    expect(uri).toBe('upi://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSBTEST1');
   });
-  it('tr only when caller passes it (merchant mode), encoded',()=>{
-    const uri=buildUpiUri({pa:'paytm.s4vfz7k@pty',pn:'Chandra Prakash Rai',amountPaise:7000,tn:'PSB123456',tr:'PSB123456'});
-    expect(uri).toBe('upi://pay?pa=paytm.s4vfz7k%40pty&pn=Chandra%20Prakash%20Rai&am=70.00&cu=INR&tn=PSB123456&tr=PSB123456');
-    expect(buildUpiUri({pa:'chandrarai655@naviaxis',pn:'CHANDRA PRAKASH RAI',amountPaise:7000,tn:'PSB123456'})).not.toContain('tr=');
+  it('tr/url/orgid/sign kabhi nahi, mc sirf genuine 4-digit par',()=>{
+    const uri=buildUpiUri({pa:'paytm.s4vfz7k@pty',pn:'Chandra Prakash Rai',amountPaise:7003,tn:'PSB123456'});
+    for(const k of ['tr=','url=','orgid=','sign=','mc=']) expect(uri).not.toContain(k);
+    const withMc=buildUpiUri({pa:'shop@okaxis',pn:'Shop',amountPaise:7003,tn:'PSB1',mc:'5411'});
+    expect(withMc).toContain('&mc=5411&am=70.03');
+    expect(buildUpiUri({pa:'a@b',pn:'A',amountPaise:100,tn:'X',mc:'fake'})).not.toContain('mc=');
+  });
+  it('withAmount + withoutAmount dono query/URI',()=>{
+    const q=buildUpiQueries({pa:'chandrarai655@naviaxis',pn:'CHANDRA PRAKASH RAI',amountPaise:107,tn:'PSB-42'});
+    expect(q.withAmountQuery).toBe('pa=chandrarai655@naviaxis&pn=CHANDRA%20PRAKASH%20RAI&am=1.07&cu=INR&tn=PSB42');
+    expect(q.withoutAmountQuery).toBe('pa=chandrarai655@naviaxis&pn=CHANDRA%20PRAKASH%20RAI&cu=INR&tn=PSB42');
+    expect(q.upiUri).toBe('upi://pay?'+q.withAmountQuery);
+    expect(q.upiUriNoAmount).toBe('upi://pay?'+q.withoutAmountQuery);
+    for(const k of ['tr=','mc=','orgid=','sign=']) { expect(q.upiUri).not.toContain(k); expect(q.upiUriNoAmount).not.toContain(k); }
   });
   it('rejects missing VPA and non-positive amount',()=>{
     expect(()=>buildUpiUri({pa:'',pn:'A',amountPaise:100,tn:'X'})).toThrowError(/UPI ID is not set/);
@@ -245,20 +255,20 @@ import {UPI_APPS,androidIntentUrl,appSchemeUrl} from '../../user-app/src/upiApps
 describe('UPI app selector URIs (merchant Paytm, ₹1 test)',()=>{
   const uri=buildUpiUri({pa:'paytmqr6igwx2@ptys',pn:'Paytm',amountPaise:100,tn:'PSB123456'});
   it('generic chooser payload exact',()=>{
-    expect(uri).toBe('upi://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
+    expect(uri).toBe('upi://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
   });
   it('har app package intent me same payload + browser fallback',()=>{
     expect(UPI_APPS.map((a:any)=>a.name)).toEqual(['GPay','PhonePe','Paytm','BHIM','Navi']);
     for(const app of UPI_APPS){
       const href=androidIntentUrl(uri,app.pkg);
-      expect(href.startsWith('intent://pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456#Intent;scheme=upi;package='+app.pkg)).toBe(true);
+      expect(href.startsWith('intent://pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456#Intent;scheme=upi;package='+app.pkg)).toBe(true);
       expect(href).toContain('S.browser_fallback_url='+encodeURIComponent(uri));
       expect(href.endsWith(';end')).toBe(true);
     }
   });
   it('app scheme variants payload nahi badalte',()=>{
     const byName=Object.fromEntries(UPI_APPS.map((a:any)=>[a.name,a]));
-    expect(appSchemeUrl(uri,byName.GPay)).toBe('tez://upi/pay?pa=paytmqr6igwx2%40ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
+    expect(appSchemeUrl(uri,byName.GPay)).toBe('tez://upi/pay?pa=paytmqr6igwx2@ptys&pn=Paytm&am=1.00&cu=INR&tn=PSB123456');
     expect(appSchemeUrl(uri,byName.PhonePe)).toContain('phonepe://pay?pa=');
     expect(appSchemeUrl(uri,byName.Paytm)).toContain('paytmmp://pay?pa=');
     expect(appSchemeUrl(uri,byName.BHIM)).toContain('bhim://pay?pa=');
