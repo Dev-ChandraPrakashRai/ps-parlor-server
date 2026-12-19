@@ -72,6 +72,7 @@ describe('razorpay checkout',()=>{
     expect(next.gatewayWebhookSecretEnc).not.toContain('whsec123');
     const v=publicGatewayConfig(next); expect(v.gatewayHasWebhookSecret).toBe(true);
     expect(JSON.stringify(v)).not.toContain('whsec123');
-    expect(publicRazorpay({paymentConfig:next})).toMatchObject({enabled:true,mode:'test'});
+    // 2026-12-19 policy: test mode customer ko enabled nahi dikhta.
+    expect(publicRazorpay({paymentConfig:next})).toMatchObject({enabled:false,mode:'test'});
   });
 });

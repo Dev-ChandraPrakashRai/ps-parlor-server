@@ -45,7 +45,10 @@ export function buildUpiUri(opts:{pa:string;pn:string;amountPaise:number;tn:stri
   const am=(amountPaise/100).toFixed(2);
   const params:[string,string][]=[['pa',pa],['pn',pn],['am',am],['cu','INR'],['tn',tn]];
   if(tr) params.push(['tr',tr]);
-  return 'upi://pay?'+params.map(([k,v])=>`${k}=${encodeURIComponent(v)}`).join('&');
+  // pa ka '@' encode mat karo: NPCI/Paytm QR payload me VPA seedha hota hai
+  // (pa=paytm.s4fqh7j@pty); %40 wala VPA kuch payer apps decline kar dete hain.
+  return 'upi://pay?'+params.map(([k,v])=>
+    `${k}=${k==='pa'?encodeURIComponent(v).replace(/%40/gi,'@'):encodeURIComponent(v)}`).join('&');
 }
 
 export interface ResolvedPaymentConfig{

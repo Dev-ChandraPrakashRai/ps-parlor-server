@@ -104,7 +104,10 @@ api.post('/bookings/:id/razorpay-order',requireAuth,async(req:Authed,res,next)=>
   if(b.paymentStatus==='paid') return ok(res,{alreadyPaid:true,booking:bookingSummary(b)});
   const parlor:any=await Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
   const cfg=razorpayConfig(parlor);
-  if(!cfg) return res.status(503).json({error:'GATEWAY_DISABLED',message:'Razorpay band hai — QR se pay karo'});
+  // 2026-12-19: KYC reject ke baad test-mode checkout poori tarah band —
+  // test payment se booking bina asli paisa confirm ho sakti thi. Live
+  // keys aane par hi gateway khulega; tab tak sirf apna UPI system.
+  if(!cfg||cfg.mode==='test') return res.status(503).json({error:'GATEWAY_DISABLED',message:'Razorpay band hai — QR se pay karo'});
   const {attempt,expired}=await getOrCreatePaymentAttempt(b,parlor);
   if(expired) return res.status(410).json({error:'ATTEMPT_EXPIRED',message:'Payment window khatam — dobara booking karo'});
   if(!attempt.gatewayOrderId){
@@ -166,7 +169,11 @@ api.post('/bookings/:id/payment-attempt',requireAuth,async(req:Authed,res,next)=
     data:{attempt,booking:bookingSummary(b),serverNow:new Date().toISOString()}});
   const amountPaise=attempt?.amountPaise??amountPaiseOf(b);
   const qrUri=(attempt?.recipientVpaSnapshot||config.recipientVpa)?buildUpiUri({pa:attempt?.recipientVpaSnapshot||config.recipientVpa,
-    pn:attempt?.recipientNameSnapshot||config.registeredName||parlor?.name||'NOVYX',
+    // pn merchant QR payload se match rakho (Paytm merchant QR me pn=Paytm
+    // hai): naam mismatch par kuch payer apps intent/QR decline kar dete
+    // hain. Display naam (registeredName) page par alag se dikhta hai.
+    pn:(config.intentSupported&&config.providerName)?config.providerName
+      :(attempt?.recipientNameSnapshot||config.registeredName||parlor?.name||'NOVYX'),
     amountPaise,tn:b.code,
     // tr sirf verified merchant mode me; personal Navi manual QR par nahi.
     ...(config.intentSupported?{tr:b.code}:{})}):null;

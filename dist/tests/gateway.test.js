@@ -72,6 +72,7 @@ const gateway_service_2 = require("../src/services/gateway.service");
         const v = (0, gateway_service_1.publicGatewayConfig)(next);
         (0, vitest_1.expect)(v.gatewayHasWebhookSecret).toBe(true);
         (0, vitest_1.expect)(JSON.stringify(v)).not.toContain('whsec123');
-        (0, vitest_1.expect)((0, gateway_service_2.publicRazorpay)({ paymentConfig: next })).toMatchObject({ enabled: true, mode: 'test' });
+        // 2026-12-19 policy: test mode customer ko enabled nahi dikhta.
+        (0, vitest_1.expect)((0, gateway_service_2.publicRazorpay)({ paymentConfig: next })).toMatchObject({ enabled: false, mode: 'test' });
     });
 });

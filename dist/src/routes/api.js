@@ -415,7 +415,10 @@ exports.api.post('/bookings/:id/razorpay-order', auth_1.requireAuth, async (req,
             return ok(res, { alreadyPaid: true, booking: (0, payment_service_1.bookingSummary)(b) });
         const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
         const cfg = (0, gateway_service_1.razorpayConfig)(parlor);
-        if (!cfg)
+        // 2026-12-19: KYC reject ke baad test-mode checkout poori tarah band —
+        // test payment se booking bina asli paisa confirm ho sakti thi. Live
+        // keys aane par hi gateway khulega; tab tak sirf apna UPI system.
+        if (!cfg || cfg.mode === 'test')
             return res.status(503).json({ error: 'GATEWAY_DISABLED', message: 'Razorpay band hai — QR se pay karo' });
         const { attempt, expired } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
         if (expired)
@@ -507,7 +510,11 @@ exports.api.post('/bookings/:id/payment-attempt', auth_1.requireAuth, async (req
                 data: { attempt, booking: (0, payment_service_1.bookingSummary)(b), serverNow: new Date().toISOString() } });
         const amountPaise = attempt?.amountPaise ?? (0, payment_service_1.amountPaiseOf)(b);
         const qrUri = (attempt?.recipientVpaSnapshot || config.recipientVpa) ? (0, payment_service_1.buildUpiUri)({ pa: attempt?.recipientVpaSnapshot || config.recipientVpa,
-            pn: attempt?.recipientNameSnapshot || config.registeredName || parlor?.name || 'NOVYX',
+            // pn merchant QR payload se match rakho (Paytm merchant QR me pn=Paytm
+            // hai): naam mismatch par kuch payer apps intent/QR decline kar dete
+            // hain. Display naam (registeredName) page par alag se dikhta hai.
+            pn: (config.intentSupported && config.providerName) ? config.providerName
+                : (attempt?.recipientNameSnapshot || config.registeredName || parlor?.name || 'NOVYX'),
             amountPaise, tn: b.code,
             // tr sirf verified merchant mode me; personal Navi manual QR par nahi.
             ...(config.intentSupported ? { tr: b.code } : {}) }) : null;

@@ -140,7 +140,8 @@ export function razorpayConfig(parlor:any){
 }
 export function publicRazorpay(parlor:any){
   const c=razorpayConfig(parlor);
-  return c?{enabled:true,provider:'razorpay',mode:c.mode,keyId:c.keyId}
+  // Test mode customer ko kabhi enabled nahi dikhta (2026-12-19).
+  return (c&&c.mode!=='test')?{enabled:true,provider:'razorpay',mode:c.mode,keyId:c.keyId}
           :{enabled:false,provider:'none',mode:'test',keyId:''};
 }
 const rzpAuth=(keyId:string,secret:string)=>'Basic '+Buffer.from(`${keyId}:${secret}`).toString('base64');
