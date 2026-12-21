@@ -94,8 +94,11 @@ async function confirmByOrder(orderId, amountPaise, deliveryId, provider, event,
     }
     attempt.gatewayStatus = 'PAID';
     attempt.gatewayUpdatedAt = new Date();
+    attempt.receivedAmountPaise = amountPaise;
+    attempt.providerOrderId = orderId;
     if (paymentId) {
         attempt.gatewayPaymentId = paymentId;
+        attempt.providerPaymentId = paymentId;
         attempt.transactionReference = paymentId;
     }
     if (provider === 'razorpay') {
@@ -113,9 +116,9 @@ async function confirmByOrder(orderId, amountPaise, deliveryId, provider, event,
     await ev.save();
     return { statusCode: 200, body: { ok: true, bookingCode: booking.code } };
 }
-exports.gatewayWebhook.post('/gateway/:provider', express_1.default.raw({ type: '*/*', limit: '256kb' }), async (req, res) => {
+const webhookHandler = async (req, res) => {
     try {
-        const provider = String(req.params.provider || '').toLowerCase();
+        const provider = String(req.params.provider || req.webhookProvider || '').toLowerCase();
         if (!['paytm', 'razorpay', 'jadupe'].includes(provider))
             return res.status(404).json({ error: 'UNKNOWN_PROVIDER' });
         const gw = await loadGateway(provider);
@@ -146,14 +149,35 @@ exports.gatewayWebhook.post('/gateway/:provider', express_1.default.raw({ type: 
                 body = Object.fromEntries(new URLSearchParams(raw.toString('utf8')));
             }
             const txnId = String(body.txn_id || body.txnId || body.id || body.data?.txn_id || body.data?.id || body.transaction?.id || '');
+            const payloadHash = crypto_1.default.createHash('sha256').update(raw).digest('hex');
+            const deliveryId = `jadupe-trigger:${payloadHash}`;
+            let duplicate = false;
+            const attempt = txnId ? await models_1.PaymentAttempt.findOne({ gatewayOrderId: txnId, paymentProvider: 'jadupe' }).sort({ createdAt: -1 }) : null;
+            try {
+                await models_1.WebhookEvent.create({ provider: 'jadupe', deliveryId, event: 'trigger', payloadHash,
+                    gatewayOrderId: txnId || undefined, attemptId: attempt?._id,
+                    amountPaise: attempt?.amountPaise, currency: 'INR',
+                    status: attempt ? 'received' : 'ignored', reason: attempt ? undefined : (txnId ? 'attempt not found' : 'no txn id'),
+                    processedAt: new Date() });
+            }
+            catch (e) {
+                if (e?.code === 11000)
+                    duplicate = true;
+                else
+                    throw e;
+            }
             if (!txnId)
-                return res.json({ ok: true, ignored: true, reason: 'no txn id' });
-            const attempt = await models_1.PaymentAttempt.findOne({ gatewayOrderId: txnId, paymentProvider: 'jadupe' }).sort({ createdAt: -1 });
+                return res.json({ ok: true, ignored: true, reason: 'no txn id', duplicate });
             if (!attempt)
-                return res.json({ ok: true, ignored: true, reason: 'attempt not found' });
+                return res.json({ ok: true, ignored: true, reason: 'attempt not found', duplicate });
             const txn = await (0, gateway_service_1.checkJadupeStatus)(gw.secret, txnId);
+            attempt.providerStatus = String(txn.status || '');
+            attempt.gatewayUpdatedAt = new Date();
+            if (attempt.status === 'awaiting_payment')
+                attempt.specStatus = 'VERIFICATION_PENDING';
+            await attempt.save();
             if (!(0, gateway_service_1.jadupePaymentConfirmed)(txn, attempt.amountPaise, txnId))
-                return res.json({ ok: true, ignored: true, status: txn.status || 'ongoing' });
+                return res.json({ ok: true, ignored: true, status: txn.status || 'ongoing', duplicate });
             const r = await confirmByOrder(txnId, attempt.amountPaise, `jadupe:${txnId}:paid`, provider, 'payment.captured', raw, txnId);
             return res.status(r.statusCode).json(r.body);
         }
@@ -182,4 +206,8 @@ exports.gatewayWebhook.post('/gateway/:provider', express_1.default.raw({ type: 
         console.error('gateway webhook failed', e?.message || e);
         return res.status(500).json({ error: 'WEBHOOK_PROCESSING_FAILED' });
     }
-});
+};
+exports.gatewayWebhook.post('/gateway/:provider', express_1.default.raw({ type: '*/*', limit: '256kb' }), webhookHandler);
+// NOVYX PAY V3.0 spec path — JaduPe dashboard me yahi URL dalna hai:
+// POST https://novyx.novyx-gaming.workers.dev/api/webhooks/jadupe
+exports.gatewayWebhook.post('/jadupe', express_1.default.raw({ type: '*/*', limit: '256kb' }), (req, res) => { req.webhookProvider = 'jadupe'; return webhookHandler(req, res); });

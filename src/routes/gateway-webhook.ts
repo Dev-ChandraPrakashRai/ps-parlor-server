@@ -37,15 +37,15 @@ async function confirmByOrder(orderId:string,amountPaise:number,deliveryId:strin
   const booking:any=await Booking.findById(attempt.bookingId);
   if(!booking){ ev.status='ignored'; ev.reason='booking not found'; ev.processedAt=new Date(); await ev.save();
     return{statusCode:200,body:{ok:true,ignored:true}}; }
-  attempt.gatewayStatus='PAID'; attempt.gatewayUpdatedAt=new Date(); if(paymentId){attempt.gatewayPaymentId=paymentId; attempt.transactionReference=paymentId;} if(provider==='razorpay'){attempt.paymentProvider='razorpay'; attempt.paymentMethod='RAZORPAY';} if(provider==='jadupe'){attempt.paymentProvider='jadupe'; attempt.paymentMethod='JADUPE';} await attempt.save();
+  attempt.gatewayStatus='PAID'; attempt.gatewayUpdatedAt=new Date(); attempt.receivedAmountPaise=amountPaise; attempt.providerOrderId=orderId; if(paymentId){attempt.gatewayPaymentId=paymentId; attempt.providerPaymentId=paymentId; attempt.transactionReference=paymentId;} if(provider==='razorpay'){attempt.paymentProvider='razorpay'; attempt.paymentMethod='RAZORPAY';} if(provider==='jadupe'){attempt.paymentProvider='jadupe'; attempt.paymentMethod='JADUPE';} await attempt.save();
   await verifyPayment(booking,attempt,{verifiedBy:`gateway:${provider}`});
   ev.status='processed'; ev.processedAt=new Date(); await ev.save();
   return{statusCode:200,body:{ok:true,bookingCode:booking.code}};
 }
 
-gatewayWebhook.post('/gateway/:provider',express.raw({type:'*/*',limit:'256kb'}),async(req,res)=>{
+const webhookHandler=async(req:any,res:any)=>{
   try{
-    const provider=String(req.params.provider||'').toLowerCase();
+    const provider=String(req.params.provider||req.webhookProvider||'').toLowerCase();
     if(!['paytm','razorpay','jadupe'].includes(provider)) return res.status(404).json({error:'UNKNOWN_PROVIDER'});
     const gw=await loadGateway(provider);
     if(!gw) return res.status(503).json({error:'GATEWAY_DISABLED',message:'Gateway band hai — QR + manual verify chal raha hai'});
@@ -68,12 +68,25 @@ gatewayWebhook.post('/gateway/:provider',express.raw({type:'*/*',limit:'256kb'})
       // server-to-server status API success + exact amount bole.
       let body:any={}; try{ body=JSON.parse(raw.toString('utf8')||'{}'); }catch{ body=Object.fromEntries(new URLSearchParams(raw.toString('utf8'))); }
       const txnId=String(body.txn_id||body.txnId||body.id||body.data?.txn_id||body.data?.id||body.transaction?.id||'');
-      if(!txnId) return res.json({ok:true,ignored:true,reason:'no txn id'});
-      const attempt:any=await PaymentAttempt.findOne({gatewayOrderId:txnId,paymentProvider:'jadupe'}).sort({createdAt:-1});
-      if(!attempt) return res.json({ok:true,ignored:true,reason:'attempt not found'});
+      const payloadHash=crypto.createHash('sha256').update(raw).digest('hex');
+      const deliveryId=`jadupe-trigger:${payloadHash}`;
+      let duplicate=false;
+      const attempt:any=txnId?await PaymentAttempt.findOne({gatewayOrderId:txnId,paymentProvider:'jadupe'}).sort({createdAt:-1}):null;
+      try{
+        await WebhookEvent.create({provider:'jadupe',deliveryId,event:'trigger',payloadHash,
+          gatewayOrderId:txnId||undefined,attemptId:attempt?._id,
+          amountPaise:attempt?.amountPaise,currency:'INR',
+          status:attempt?'received':'ignored',reason:attempt?undefined:(txnId?'attempt not found':'no txn id'),
+          processedAt:new Date()});
+      }catch(e:any){ if(e?.code===11000) duplicate=true; else throw e; }
+      if(!txnId) return res.json({ok:true,ignored:true,reason:'no txn id',duplicate});
+      if(!attempt) return res.json({ok:true,ignored:true,reason:'attempt not found',duplicate});
       const txn:any=await checkJadupeStatus(gw.secret,txnId);
+      attempt.providerStatus=String(txn.status||''); attempt.gatewayUpdatedAt=new Date();
+      if(attempt.status==='awaiting_payment') attempt.specStatus='VERIFICATION_PENDING';
+      await attempt.save();
       if(!jadupePaymentConfirmed(txn,attempt.amountPaise,txnId))
-        return res.json({ok:true,ignored:true,status:txn.status||'ongoing'});
+        return res.json({ok:true,ignored:true,status:txn.status||'ongoing',duplicate});
       const r=await confirmByOrder(txnId,attempt.amountPaise,`jadupe:${txnId}:paid`,provider,'payment.captured',raw,txnId);
       return res.status(r.statusCode).json(r.body);
     }
@@ -95,4 +108,9 @@ gatewayWebhook.post('/gateway/:provider',express.raw({type:'*/*',limit:'256kb'})
     console.error('gateway webhook failed',e?.message||e);
     return res.status(500).json({error:'WEBHOOK_PROCESSING_FAILED'});
   }
-});
+};
+gatewayWebhook.post('/gateway/:provider',express.raw({type:'*/*',limit:'256kb'}),webhookHandler);
+// NOVYX PAY V3.0 spec path — JaduPe dashboard me yahi URL dalna hai:
+// POST https://novyx.novyx-gaming.workers.dev/api/webhooks/jadupe
+gatewayWebhook.post('/jadupe',express.raw({type:'*/*',limit:'256kb'}),
+  (req:any,res:any)=>{ req.webhookProvider='jadupe'; return webhookHandler(req,res); });

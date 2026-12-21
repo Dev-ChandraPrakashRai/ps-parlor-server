@@ -84,6 +84,16 @@ export const PaymentAttempt=model('PaymentAttempt',new Schema({
   reconciliationStatus:{type:String,enum:['none','pending','required','reconciled'],default:'none',index:true},
   failureReason:String,
   idempotencyKey:{type:String,unique:true,sparse:true,index:true},
+  // ── NOVYX PAY V3.0 spec fields (purane fields ke saath mirror) ──
+  merchantOrderId:{type:String,index:true,sparse:true}, // booking code
+  providerOrderId:{type:String,index:true,sparse:true}, // JaduPe txn id
+  providerPaymentId:{type:String,index:true,sparse:true},
+  expectedAmountPaise:Number,
+  receivedAmountPaise:Number,
+  selectedPaymentMethod:String, // phonepe/gpay/paytm/bhim/navi/amazonpay/cred/whatsapp/other/qr
+  providerStatus:String, // provider ka raw status, jaisa API ne diya
+  holdExpiresAt:Date,
+  specStatus:{type:String,enum:['CREATED','AWAITING_PAYMENT','PAYMENT_INITIATED','VERIFICATION_PENDING','VERIFIED','FAILED','EXPIRED','RECONCILIATION_REQUIRED','REFUNDED'],default:'CREATED',index:true},
 },{timestamps:true}));
 PaymentAttempt.schema.index({bookingId:1,createdAt:-1});
 PaymentAttempt.schema.index({baseAmountPaise:1,status:1,uniqueOffsetPaise:1});

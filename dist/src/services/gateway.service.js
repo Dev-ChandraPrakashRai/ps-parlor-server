@@ -23,6 +23,7 @@ exports.jadupeConfig = jadupeConfig;
 exports.publicGateway = publicGateway;
 exports.createJadupeTransaction = createJadupeTransaction;
 exports.checkJadupeStatus = checkJadupeStatus;
+exports.specStateOf = specStateOf;
 exports.jadupePaymentConfirmed = jadupePaymentConfirmed;
 const crypto_1 = __importDefault(require("crypto"));
 const env_1 = require("../config/env");
@@ -245,6 +246,34 @@ async function createJadupeTransaction(token, opts) {
 async function checkJadupeStatus(token, txnId) {
     const data = await jadupeFetch(token, '/check-payment-status', { txn_id: String(txnId) });
     return data?.data?.transaction || {};
+}
+// NOVYX PAY V3.0 state machine: internal attempt/booking state -> spec state.
+// Provider status ka matlab docs se confirm nahi hai, isliye mapping sirf
+// apne verified evidence par hai — success shabd tabhi VERIFIED jab
+// jadupePaymentConfirmed (status API + exact amount + txn) pass ho chuka ho.
+function specStateOf(attempt, booking) {
+    if (attempt?.specStatus && ['VERIFIED', 'REFUNDED', 'RECONCILIATION_REQUIRED'].includes(attempt.specStatus))
+        return attempt.specStatus;
+    const as = String(attempt?.status || '').toLowerCase();
+    if (booking?.paymentStatus === 'paid' || as === 'verified')
+        return 'VERIFIED';
+    if (as === 'refunded' || booking?.paymentStatus === 'refunded')
+        return 'REFUNDED';
+    if (as === 'reconciliation_required')
+        return 'RECONCILIATION_REQUIRED';
+    if (as === 'expired')
+        return 'EXPIRED';
+    if (as === 'rejected')
+        return 'FAILED';
+    if (as === 'verification_pending')
+        return 'VERIFICATION_PENDING';
+    if (attempt?.specStatus)
+        return attempt.specStatus;
+    if (attempt?.gatewayOrderId)
+        return 'PAYMENT_INITIATED';
+    if (attempt)
+        return 'AWAITING_PAYMENT';
+    return 'CREATED';
 }
 const JADUPE_SUCCESS = ['success', 'successful', 'completed', 'complete', 'paid', 'captured', 'approved'];
 // Pure decision: status API response + expected amount/txn -> confirmed?

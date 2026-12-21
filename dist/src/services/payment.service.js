@@ -214,8 +214,18 @@ function mergePaymentConfig(existing, input) {
 const amountPaiseOf = (b) => b?.total != null ? Math.round(+b.total * 100) : Math.round(+b?.totalPaise || 0);
 exports.amountPaiseOf = amountPaiseOf;
 function bookingSummary(b) {
+    const st = b.stationId && typeof b.stationId === 'object' ? b.stationId : null;
+    const ct = b.consoleTypeId && typeof b.consoleTypeId === 'object' ? b.consoleTypeId : null;
     return { id: String(b._id), code: b.code, total: b.total, amountPaise: (0, exports.amountPaiseOf)(b),
-        status: b.status, paymentStatus: b.paymentStatus, date: b.date, start: b.start, end: b.end };
+        status: b.status, paymentStatus: b.paymentStatus, date: b.date, start: b.start, end: b.end,
+        // NOVYX Pay checkout summary (spec §5): jo field hai wahi jata hai.
+        stationName: st?.name || undefined, consoleName: ct?.name || undefined,
+        experienceName: b.experienceNameSnapshot || b.experienceName || undefined,
+        playerCount: b.playerCount || 1, durationHours: b.durationHours,
+        durationMinutes: b.durationMinutes,
+        subtotalPaise: b.subtotalPaise ?? (b.subtotal != null ? Math.round(b.subtotal * 100) : undefined),
+        discountPaise: b.discountPaise ?? (b.discount != null ? Math.round(b.discount * 100) : 0),
+        couponCode: b.couponCode || undefined, source: b.source };
 }
 async function latestAttempt(bookingId) {
     return models_1.PaymentAttempt.findOne({ bookingId }).sort({ createdAt: -1 });
@@ -311,6 +321,10 @@ async function createAttempt(booking, config, now = new Date(), provider, attach
         idempotencyKey: String(attemptId),
         status: 'awaiting_payment',
         expiresAt: new Date(now.getTime() + exports.PAYMENT_ATTEMPT_TTL_MS),
+        merchantOrderId: booking.code,
+        expectedAmountPaise: baseAmountPaise + uniqueOffsetPaise,
+        holdExpiresAt: new Date(now.getTime() + exports.PAYMENT_ATTEMPT_TTL_MS),
+        specStatus: 'AWAITING_PAYMENT',
     });
     if (attachGateway)
         await attachGatewayToAttempt(attempt, booking, provider);
@@ -325,6 +339,7 @@ async function expireAttemptIfNeeded(booking, attempt, now = new Date()) {
     if (!attempt.expiresAt || new Date(attempt.expiresAt).getTime() > now.getTime())
         return false;
     attempt.status = 'expired';
+    attempt.specStatus = 'EXPIRED';
     await attempt.save();
     if (booking.status === 'pending')
         booking.status = 'expired';
@@ -456,6 +471,7 @@ async function claimUpiPayment(booking, parlor, utrRaw, now = new Date(), utrLas
         attempt.userUtrLast4 = utrLast4;
     attempt.claimedAt = now;
     attempt.status = late ? 'reconciliation_required' : 'verification_pending';
+    attempt.specStatus = late ? 'RECONCILIATION_REQUIRED' : 'VERIFICATION_PENDING';
     attempt.verificationStatus = 'verification_pending';
     attempt.reconciliationStatus = late ? 'required' : 'pending';
     await attempt.save();
@@ -494,7 +510,7 @@ async function ensureCollectionRecord(booking, attempt) {
     if (await models_1.Payment.findOne(dedupe))
         return;
     await models_1.Payment.create({
-        bookingId: booking._id, userId: booking.userId, provider: attempt?.paymentProvider === 'razorpay' ? 'razorpay' : 'upi', method: attempt?.paymentProvider === 'razorpay' ? 'Razorpay' : 'UPI', providerOrderId: attempt?.gatewayOrderId, providerPaymentId: attempt?.gatewayPaymentId,
+        bookingId: booking._id, userId: booking.userId, provider: attempt?.paymentProvider === 'razorpay' ? 'razorpay' : attempt?.paymentProvider === 'jadupe' ? 'jadupe' : 'upi', method: attempt?.paymentProvider === 'razorpay' ? 'Razorpay' : attempt?.paymentProvider === 'jadupe' ? 'JaduPe UPI' : 'UPI', providerOrderId: attempt?.gatewayOrderId, providerPaymentId: attempt?.gatewayPaymentId,
         kind: 'collection', channel: booking.source === 'walkin' ? 'counter' : 'online',
         transactionReference: ref, occurredAt: new Date(),
         amount: attempt ? attempt.amountPaise / 100 : booking.total, status: 'paid',
@@ -526,6 +542,7 @@ async function verifyPayment(booking, attempt, opts = {}) {
         if (conflict) {
             if (attempt && attempt.status !== 'reconciliation_required') {
                 attempt.status = 'reconciliation_required';
+                attempt.specStatus = 'RECONCILIATION_REQUIRED';
                 attempt.verificationStatus = 'verification_pending';
                 attempt.reconciliationStatus = 'required';
                 await attempt.save();
@@ -535,6 +552,8 @@ async function verifyPayment(booking, attempt, opts = {}) {
     }
     if (attempt && attempt.status !== 'verified') {
         attempt.status = 'verified';
+        attempt.specStatus = 'VERIFIED';
+        attempt.receivedAmountPaise = attempt.amountPaise;
         attempt.verificationStatus = 'verified';
         attempt.reconciliationStatus = 'reconciled';
         attempt.verifiedAt = new Date();
@@ -563,6 +582,7 @@ async function verifyPayment(booking, attempt, opts = {}) {
 async function rejectPayment(booking, attempt, reason, opts = {}) {
     if (attempt && attempt.status !== 'rejected') {
         attempt.status = 'rejected';
+        attempt.specStatus = 'FAILED';
         attempt.verificationStatus = 'rejected';
         attempt.rejectionReason = reason || 'Payment could not be verified';
         await attempt.save();
@@ -580,6 +600,7 @@ async function rejectPayment(booking, attempt, reason, opts = {}) {
 async function refundPayment(booking, attempt, note) {
     if (attempt && attempt.status !== 'refunded') {
         attempt.status = 'refunded';
+        attempt.specStatus = 'REFUNDED';
         attempt.reconciliationStatus = 'reconciled';
         if (note)
             attempt.rejectionReason = note;

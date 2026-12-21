@@ -1,5 +1,5 @@
 import {Router} from 'express'; import {hashPassword} from '../utils/password'; import crypto from 'crypto'; import {Types} from 'mongoose';
-import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,PaymentAttempt,Coupon,GamingExperience,Notification,PushSubscription,AdminAlert} from '../models';
+import {User,Parlor,ConsoleType,GamingStation,Game,Booking,BookingHold,Payment,PaymentAttempt,Coupon,GamingExperience,Notification,PushSubscription,AdminAlert,WebhookEvent} from '../models';
 import {env} from '../config/env';
 import {createHold,resolveExperience,flexibleAvailability,busyByStation} from '../services/availability.service';
 import {istParts,fmtMin} from '../services/flexible.service';
@@ -11,7 +11,7 @@ import {ensureWalkinCode,generateWalkinCode} from '../services/walkin.service';
 import {markPaidAndActivate,activateBooking,extendBooking,endEarly,istTodayStr,istNowMinutes} from '../services/admin-booking.service';
 import {getVapidPublicKey} from '../services/push.service';
 import {mergePaymentConfig,resolveAdminPaymentTarget,verifyPayment,rejectPayment,reconcilePayment,syncAttemptVerified,syncAttemptRejected} from '../services/payment.service';
-import {publicGatewayConfig} from '../services/gateway.service';
+import {publicGatewayConfig,specStateOf} from '../services/gateway.service';
 import {toMinutes,toHHMM} from '../utils/time';
 import {validateReviewUrl} from '../services/review.service';
 import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
@@ -324,6 +324,33 @@ function paymentFilterQuery(f:any={}){
   if(f.from||f.to){ q.createdAt={}; if(f.from) q.createdAt.$gte=new Date(`${f.from}T00:00:00`); if(f.to) q.createdAt.$lte=new Date(`${f.to}T23:59:59.999`); }
   return q;
 }
+// NOVYX PAY V3.0: payment attempts (provider/txn/verification/webhook/
+// reconciliation) + spec filters. Unverified kabhi revenue me nahi gina
+// jata — revenue sirf status:'paid' Payment records se banta hai (stats).
+admin.get('/payment-attempts',async(req,res,next)=>{try{
+  const q:any={};
+  const filter=String(req.query.filter||'').toLowerCase();
+  if(filter==='verified') q.status='verified';
+  else if(filter==='pending') q.status={$in:['awaiting_payment','verification_pending']};
+  else if(filter==='failed') q.status='rejected';
+  else if(filter==='expired') q.status='expired';
+  else if(filter==='review') q.$or=[{status:'reconciliation_required'},{reconciliationStatus:'required'}];
+  if(req.query.provider) q.paymentProvider=String(req.query.provider);
+  const rows:any[]=await PaymentAttempt.find(q).sort({createdAt:-1})
+    .limit(Math.min(500,Math.max(1,+String(req.query.limit||200))))
+    .populate({path:'bookingId',select:'code date start end total status paymentStatus'})
+    .populate({path:'customerId',select:'name phone'}).lean();
+  const orderIds=rows.map((r:any)=>r.gatewayOrderId).filter(Boolean);
+  const events:any[]=orderIds.length?await WebhookEvent.find({gatewayOrderId:{$in:orderIds}})
+    .sort({createdAt:-1}).select('gatewayOrderId status event createdAt').lean():[];
+  const lastEvent=new Map<string,any>();
+  for(const e of events) if(!lastEvent.has(e.gatewayOrderId)) lastEvent.set(e.gatewayOrderId,e);
+  ok(res,rows.map((r:any)=>({...r,
+    specState:specStateOf(r,r.bookingId),
+    webhook:lastEvent.get(r.gatewayOrderId)||null,
+    bookingCode:r.bookingId?.code||r.merchantOrderId||'',
+    customerName:r.customerId?.name||'Customer'})));
+}catch(e){next(e)}});
 admin.delete('/payments/all',async(req,res,next)=>{try{
   if(req.body?.confirm!=='DELETE ALL') return res.status(400).json({error:'CONFIRM_REQUIRED',message:'All delete ke liye confirm bhejo'});
   const r=await Payment.deleteMany({}); ok(res,{deleted:r.deletedCount});

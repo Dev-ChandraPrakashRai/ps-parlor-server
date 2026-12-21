@@ -500,11 +500,16 @@ exports.api.post('/bookings/:id/jadupe-order', auth_1.requireAuth, async (req, r
         const site = (env_1.env.siteUrl || 'https://novyx.novyx-gaming.workers.dev').replace(/\/$/, '');
         const txn = await (0, gateway_service_1.createJadupeTransaction)(cfg.token, { amountPaise: attempt.amountPaise,
             name: customer?.name || '', email: customer?.email || '', mobile: customer?.phoneSet ? customer.phone : '',
-            redirectUrl: `${site}/payment/${b._id}` });
+            redirectUrl: `${site}/payment/return?booking=${b._id}` });
         attempt.paymentProvider = 'jadupe';
         attempt.paymentMethod = 'JADUPE';
         attempt.gatewayOrderId = txn.txnId;
         attempt.gatewayCheckoutUrl = txn.paymentLink;
+        attempt.providerOrderId = txn.txnId;
+        attempt.merchantOrderId = b.code;
+        attempt.expectedAmountPaise = attempt.amountPaise;
+        attempt.holdExpiresAt = attempt.expiresAt;
+        attempt.specStatus = 'PAYMENT_INITIATED';
         attempt.gatewayStatus = 'CREATED';
         attempt.gatewayUpdatedAt = new Date();
         await attempt.save();
@@ -538,11 +543,16 @@ exports.api.post('/bookings/:id/jadupe-app-links', auth_1.requireAuth, async (re
             const site = (env_1.env.siteUrl || 'https://novyx.novyx-gaming.workers.dev').replace(/\/$/, '');
             const txn = await (0, gateway_service_1.createJadupeTransaction)(cfg.token, { amountPaise: attempt.amountPaise,
                 name: customer?.name || '', email: customer?.email || '', mobile: customer?.phoneSet ? customer.phone : '',
-                redirectUrl: `${site}/payment/${b._id}` });
+                redirectUrl: `${site}/payment/return?booking=${b._id}` });
             attempt.paymentProvider = 'jadupe';
             attempt.paymentMethod = 'JADUPE';
             attempt.gatewayOrderId = txn.txnId;
             attempt.gatewayCheckoutUrl = txn.paymentLink;
+            attempt.providerOrderId = txn.txnId;
+            attempt.merchantOrderId = b.code;
+            attempt.expectedAmountPaise = attempt.amountPaise;
+            attempt.holdExpiresAt = attempt.expiresAt;
+            attempt.specStatus = 'PAYMENT_INITIATED';
             attempt.gatewayStatus = 'CREATED';
             attempt.gatewayUpdatedAt = new Date();
             await attempt.save();
@@ -562,59 +572,28 @@ exports.api.post('/bookings/:id/jadupe-app-links', auth_1.requireAuth, async (re
         next(e);
     }
 });
-// Web SDK session: token public config me nahi, sirf booking owner ko
-// authenticated endpoint se milta hai (SDK ko client token chahiye).
-exports.api.post('/bookings/:id/jadupe-sdk-session', auth_1.requireAuth, async (req, res, next) => {
+// NOVYX PAY V3.0: jadupe-sdk-session aur jadupe-register-txn HATA diye.
+// Official SDK (jadupe.com/sdk/checkout.js) inspect karke confirm hua:
+// token wahi privileged Bearer API token hai jo server use karta hai,
+// publishable checkout token nahi hai — browser ko kabhi nahi milega.
+// Transaction sirf server banata hai; browser se txn id register nahi hota.
+exports.api.post('/bookings/:id/payment-method', auth_1.requireAuth, async (req, res, next) => {
     try {
+        const app = String(req.body?.app || '').toLowerCase();
+        if (!['phonepe', 'gpay', 'paytm', 'bhim', 'navi', 'amazonpay', 'cred', 'whatsapp', 'other', 'qr'].includes(app))
+            return res.status(400).json({ error: 'INVALID_APP' });
         const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
         if (!b)
             return res.status(404).json({ error: 'NOT_FOUND' });
-        if (b.paymentStatus === 'paid')
-            return ok(res, { alreadyPaid: true, booking: (0, payment_service_1.bookingSummary)(b) });
-        const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
-        const cfg = (0, gateway_service_1.jadupeConfig)(parlor);
-        if (!cfg)
-            return res.status(503).json({ error: 'GATEWAY_DISABLED', message: 'JaduPe band hai — QR se pay karo' });
-        const { attempt, expired } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
-        if (expired)
-            return res.status(410).json({ error: 'ATTEMPT_EXPIRED', message: 'Payment window khatam — dobara booking karo' });
-        const customer = await models_1.User.findById(req.user.id).select('name email phone phoneSet').lean();
-        const site = (env_1.env.siteUrl || 'https://novyx.novyx-gaming.workers.dev').replace(/\/$/, '');
-        res.set('Cache-Control', 'no-store');
-        ok(res, { provider: 'jadupe', token: cfg.token, amountPaise: attempt.amountPaise, payload: {
-                type: 'any', user_name: customer?.name || 'Customer',
-                user_email: customer?.email || 'customer@novyx.in',
-                user_mobile: String(customer?.phoneSet ? customer.phone : '').replace(/\D/g, '').slice(-10) || '9999999999',
-                amount: Math.round(attempt.amountPaise) / 100,
-                redirect_url: `${site}/payment/${b._id}`
-            } });
-    }
-    catch (e) {
-        next(e);
-    }
-});
-// SDK se txn id mile to register karo; confirm phir bhi status-check se hi.
-exports.api.post('/bookings/:id/jadupe-register-txn', auth_1.requireAuth, async (req, res, next) => {
-    try {
-        const txnId = String(req.body?.txnId || '').trim().slice(0, 120);
-        if (!txnId)
-            return res.status(400).json({ error: 'TXN_REQUIRED' });
-        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
-        if (!b)
-            return res.status(404).json({ error: 'NOT_FOUND' });
-        if (b.paymentStatus === 'paid')
-            return ok(res, { paid: true, alreadyPaid: true });
         const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
         const { attempt } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
-        attempt.paymentProvider = 'jadupe';
-        attempt.paymentMethod = 'JADUPE';
-        attempt.gatewayOrderId = txnId;
-        attempt.gatewayStatus = 'CREATED';
-        attempt.gatewayUpdatedAt = new Date();
-        await attempt.save();
-        if (!(await models_1.Payment.findOne({ providerOrderId: txnId })))
-            await models_1.Payment.create({ bookingId: b._id, userId: req.user.id, provider: 'jadupe', providerOrderId: txnId, amount: attempt.amountPaise / 100, status: 'created', method: 'JaduPe', kind: 'collection', channel: 'online', idempotencyKey: `jadupe-order:${txnId}` });
-        ok(res, { registered: true, txnId });
+        if (attempt && attempt.status === 'awaiting_payment') {
+            attempt.selectedPaymentMethod = app;
+            if (attempt.paymentProvider === 'jadupe')
+                attempt.specStatus = 'PAYMENT_INITIATED';
+            await attempt.save();
+        }
+        ok(res, { recorded: true, app });
     }
     catch (e) {
         next(e);
@@ -637,12 +616,18 @@ exports.api.post('/bookings/:id/jadupe-verify', auth_1.requireAuth, async (req, 
         const txn = await (0, gateway_service_1.checkJadupeStatus)(cfg.token, attempt.gatewayOrderId);
         attempt.gatewayStatus = String(txn.status || 'UNKNOWN').toUpperCase();
         attempt.gatewayUpdatedAt = new Date();
+        attempt.providerStatus = String(txn.status || '');
+        attempt.providerOrderId = attempt.gatewayOrderId;
+        if (attempt.status === 'awaiting_payment')
+            attempt.specStatus = 'VERIFICATION_PENDING';
         if (!(0, gateway_service_1.jadupePaymentConfirmed)(txn, attempt.amountPaise, attempt.gatewayOrderId)) {
             await attempt.save();
             return ok(res, { paid: false, status: txn.status || 'ongoing', message: 'Payment abhi confirm nahi hua — dobara pay mat karo, thodi der me check karo', booking: (0, payment_service_1.bookingSummary)(b) });
         }
         attempt.gatewayStatus = 'PAID';
         attempt.gatewayPaymentId = attempt.gatewayOrderId;
+        attempt.providerPaymentId = attempt.gatewayOrderId;
+        attempt.receivedAmountPaise = attempt.amountPaise;
         attempt.transactionReference = attempt.gatewayOrderId;
         await attempt.save();
         await (0, payment_service_1.verifyPayment)(b, attempt, { verifiedBy: 'gateway:jadupe' });
@@ -675,7 +660,7 @@ exports.api.get('/payments/upi-details', async (_req, res, next) => {
 });
 exports.api.post('/bookings/:id/payment-attempt', auth_1.requireAuth, async (req, res, next) => {
     try {
-        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id }).populate('stationId consoleTypeId');
         if (!b)
             return res.status(404).json({ error: 'NOT_FOUND' });
         const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
@@ -709,7 +694,7 @@ exports.api.get('/bookings/:id/payment-status', auth_1.requireAuth, async (req, 
         const { attempt, serverNow, expiresAt } = await (0, payment_service_1.paymentStatusFor)(b);
         // Navi Connect evidence flag: detected != paid; admin verification decides.
         const detected = await (0, connect_service_1.paymentDetectedFor)(b).catch(() => ({ paymentDetected: false, detectedAt: null, detectionStatus: null }));
-        ok(res, { bookingStatus: b.status, paymentStatus: b.paymentStatus, attempt, serverNow, expiresAt, ...detected,
+        ok(res, { bookingStatus: b.status, paymentStatus: b.paymentStatus, attempt, serverNow, expiresAt, specState: (0, gateway_service_1.specStateOf)(attempt, b), ...detected,
             booking: { id: String(b._id), code: b.code, total: b.total, status: b.status, paymentStatus: b.paymentStatus } });
     }
     catch (e) {

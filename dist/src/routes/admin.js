@@ -636,6 +636,46 @@ function paymentFilterQuery(f = {}) {
     }
     return q;
 }
+// NOVYX PAY V3.0: payment attempts (provider/txn/verification/webhook/
+// reconciliation) + spec filters. Unverified kabhi revenue me nahi gina
+// jata — revenue sirf status:'paid' Payment records se banta hai (stats).
+exports.admin.get('/payment-attempts', async (req, res, next) => {
+    try {
+        const q = {};
+        const filter = String(req.query.filter || '').toLowerCase();
+        if (filter === 'verified')
+            q.status = 'verified';
+        else if (filter === 'pending')
+            q.status = { $in: ['awaiting_payment', 'verification_pending'] };
+        else if (filter === 'failed')
+            q.status = 'rejected';
+        else if (filter === 'expired')
+            q.status = 'expired';
+        else if (filter === 'review')
+            q.$or = [{ status: 'reconciliation_required' }, { reconciliationStatus: 'required' }];
+        if (req.query.provider)
+            q.paymentProvider = String(req.query.provider);
+        const rows = await models_1.PaymentAttempt.find(q).sort({ createdAt: -1 })
+            .limit(Math.min(500, Math.max(1, +String(req.query.limit || 200))))
+            .populate({ path: 'bookingId', select: 'code date start end total status paymentStatus' })
+            .populate({ path: 'customerId', select: 'name phone' }).lean();
+        const orderIds = rows.map((r) => r.gatewayOrderId).filter(Boolean);
+        const events = orderIds.length ? await models_1.WebhookEvent.find({ gatewayOrderId: { $in: orderIds } })
+            .sort({ createdAt: -1 }).select('gatewayOrderId status event createdAt').lean() : [];
+        const lastEvent = new Map();
+        for (const e of events)
+            if (!lastEvent.has(e.gatewayOrderId))
+                lastEvent.set(e.gatewayOrderId, e);
+        ok(res, rows.map((r) => ({ ...r,
+            specState: (0, gateway_service_1.specStateOf)(r, r.bookingId),
+            webhook: lastEvent.get(r.gatewayOrderId) || null,
+            bookingCode: r.bookingId?.code || r.merchantOrderId || '',
+            customerName: r.customerId?.name || 'Customer' })));
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.admin.delete('/payments/all', async (req, res, next) => {
     try {
         if (req.body?.confirm !== 'DELETE ALL')
