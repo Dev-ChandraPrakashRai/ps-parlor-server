@@ -556,7 +556,7 @@ exports.api.post('/bookings/:id/jadupe-app-links', auth_1.requireAuth, async (re
         if (!m || Math.round(parseFloat(String(am)) * 100) !== Math.round(attempt.amountPaise))
             return ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, upiQuery: null, amountPaise: attempt.amountPaise, message: 'App link nahi mila — Pay Now ya QR se pay karo' });
         res.set('Cache-Control', 'no-store');
-        ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, upiQuery: m[1], amountPaise: attempt.amountPaise });
+        ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, upiQuery: m[1], paymentLink: attempt.gatewayCheckoutUrl || '', amountPaise: attempt.amountPaise });
     }
     catch (e) {
         next(e);

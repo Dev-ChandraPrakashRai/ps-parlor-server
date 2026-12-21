@@ -116,7 +116,7 @@ async function confirmByOrder(orderId, amountPaise, deliveryId, provider, event,
 exports.gatewayWebhook.post('/gateway/:provider', express_1.default.raw({ type: '*/*', limit: '256kb' }), async (req, res) => {
     try {
         const provider = String(req.params.provider || '').toLowerCase();
-        if (!['paytm', 'razorpay'].includes(provider))
+        if (!['paytm', 'razorpay', 'jadupe'].includes(provider))
             return res.status(404).json({ error: 'UNKNOWN_PROVIDER' });
         const gw = await loadGateway(provider);
         if (!gw)
