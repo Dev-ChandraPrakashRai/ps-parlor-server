@@ -71,7 +71,7 @@ const webhookHandler=async(req:any,res:any)=>{
       const payloadHash=crypto.createHash('sha256').update(raw).digest('hex');
       const deliveryId=`jadupe-trigger:${payloadHash}`;
       let duplicate=false;
-      const attempt:any=txnId?await PaymentAttempt.findOne({gatewayOrderId:txnId,paymentProvider:'jadupe'}).sort({createdAt:-1}):null;
+      let attempt:any=txnId?await PaymentAttempt.findOne({gatewayOrderId:txnId,paymentProvider:'jadupe'}).sort({createdAt:-1}):null;
       try{
         await WebhookEvent.create({provider:'jadupe',deliveryId,event:'trigger',payloadHash,
           gatewayOrderId:txnId||undefined,attemptId:attempt?._id,
@@ -80,8 +80,22 @@ const webhookHandler=async(req:any,res:any)=>{
           processedAt:new Date()});
       }catch(e:any){ if(e?.code===11000) duplicate=true; else throw e; }
       if(!txnId) return res.json({ok:true,ignored:true,reason:'no txn id',duplicate});
-      if(!attempt) return res.json({ok:true,ignored:true,reason:'attempt not found',duplicate});
       const txn:any=await checkJadupeStatus(gw.secret,txnId);
+      if(!attempt){
+        // SDK checkout transaction browser se banta hai, isliye attempt par
+        // txn id pehle se nahi hota. Status API success + exact amount +
+        // window me EK hi awaiting jadupe attempt ho tabhi attach+confirm;
+        // ambiguity par kuch confirm nahi, admin review.
+        const amtPaise=Math.round(parseFloat(String(txn.amount))*100);
+        const candidates=Number.isFinite(amtPaise)?await PaymentAttempt.find({
+          paymentProvider:'jadupe',status:'awaiting_payment',amountPaise:amtPaise,
+          expiresAt:{$gte:new Date(Date.now()-30*60000)}}).sort({createdAt:-1}).limit(2):[];
+        if(candidates.length!==1||!jadupePaymentConfirmed(txn,amtPaise,txnId))
+          return res.json({ok:true,ignored:true,reason:'attempt not found or ambiguous',duplicate});
+        attempt=candidates[0];
+        attempt.gatewayOrderId=txnId; attempt.providerOrderId=txnId;
+        await attempt.save();
+      }
       attempt.providerStatus=String(txn.status||''); attempt.gatewayUpdatedAt=new Date();
       if(attempt.status==='awaiting_payment') attempt.specStatus='VERIFICATION_PENDING';
       await attempt.save();

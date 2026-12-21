@@ -4,18 +4,25 @@
 - SDK sirf ek kaam karta hai: `POST /api/transactions/create` par payload
   bhejta hai `Authorization: Bearer <token>` ke saath, phir response ke
   `data.paymentLink` par browser redirect kar deta hai.
-- Token wahi privileged Bearer API token hai jo server use karta hai —
-  publishable checkout token NAHI hai. Isliye token browser ko kabhi nahi
-  milta; transaction sirf NOVYX server banata hai. (Purana
-  `jadupe-sdk-session` endpoint jo token booking-owner ko deta tha, V3 me
-  hata diya gaya. `jadupe-register-txn` bhi hata — browser se txn id
-  register nahi hota.)
+- Token wahi Bearer API token hai jo server use karta hai; SDK ko wo
+  browser me chahiye. Owner confirm (2026-12-21) ke hisaab se SDK
+  checkout hi asal working route hai, isliye wahi PRIMARY hai: token
+  sirf authenticated booking owner ko `jadupe-sdk-session` se, no-store,
+  milta hai — public config me kabhi nahi. Amount/payload server banata
+  hai. Token exposed mana jaye to dashboard se rotate karo (neeche).
 - SDK me koi customization, app selection, dynamic QR, merchant order ID
   ya session API documented nahi hai. `type: "any"` hi ekmatra documented
   type hai; app-wise enum docs me nahi hai.
 
 ## Provider compatibility (sach, bina claim ke)
-- Route A (generic UPI intent): JaduPe transaction ke status API
+- PRIMARY (asal me kaam kiya, owner confirm 2026-12-21): official SDK
+  checkout — Pay Now -> jadupe.com/sdk/checkout.js -> JaduPe payment
+  page (Paytm/GPay wahi dikhata hai jo JaduPe deta hai). Confirm return
+  page + webhook trigger par server status API se hota hai; SDK txn
+  attempt se webhook par exact-amount + ek hi awaiting attempt match
+  se attach hota hai, ambiguity par confirm nahi.
+- SECONDARY (phone par abhi confirm nahi): apne page ke app buttons —
+  Route A (generic UPI intent): JaduPe transaction ke status API
   `query_url` se standard `upi://pay?...` intent milta hai. NOVYX apne
   page par wahi intent app-package wise kholta hai (PhonePe, Google Pay,
   Paytm, BHIM, Navi, Amazon Pay, CRED, WhatsApp, Other UPI) +
