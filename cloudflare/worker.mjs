@@ -115,7 +115,7 @@ export class NovyxServer {
 function doStub(env) {
   // v31: 2026-12-19 Razorpay test checkout band + UPI QR/intent fix ke liye
   // fresh instance (purana DO purana code chalata rehta hai).
-  return env.NOVYX_SERVER.get(env.NOVYX_SERVER.idFromName('novyx-v46'));
+  return env.NOVYX_SERVER.get(env.NOVYX_SERVER.idFromName('novyx-v47'));
 }
 
 export default {

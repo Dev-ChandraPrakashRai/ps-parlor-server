@@ -80,7 +80,9 @@ const webhookHandler=async(req:any,res:any)=>{
           processedAt:new Date()});
       }catch(e:any){ if(e?.code===11000) duplicate=true; else throw e; }
       if(!txnId) return res.json({ok:true,ignored:true,reason:'no txn id',duplicate});
-      const txn:any=await checkJadupeStatus(gw.secret,txnId);
+      let txn:any;
+      try{ txn=await checkJadupeStatus(gw.secret,txnId); }
+      catch{ return res.json({ok:true,ignored:true,reason:'status check failed',duplicate}); }
       if(!attempt){
         // SDK checkout transaction browser se banta hai, isliye attempt par
         // txn id pehle se nahi hota. Status API success + exact amount +
