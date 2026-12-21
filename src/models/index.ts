@@ -76,7 +76,7 @@ export const PaymentAttempt=model('PaymentAttempt',new Schema({
   gatewayOrderId:{type:String,unique:true,sparse:true,index:true},
   gatewayCheckoutUrl:String,
   currency:{type:String,default:'INR'},
-  paymentMethod:{type:String,enum:['MANUAL_UPI','UPI','COD','CASH_COUNTER','CARD_COUNTER','RAZORPAY'],default:'MANUAL_UPI'},
+  paymentMethod:{type:String,enum:['MANUAL_UPI','UPI','COD','CASH_COUNTER','CARD_COUNTER','RAZORPAY','JADUPE'],default:'MANUAL_UPI'},
   gatewayStatus:String,
   gatewayUpdatedAt:Date,
   gatewayEvidence:{type:gatewayEvidenceSchema,default:undefined},
