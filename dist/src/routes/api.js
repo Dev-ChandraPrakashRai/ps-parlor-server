@@ -516,6 +516,52 @@ exports.api.post('/bookings/:id/jadupe-order', auth_1.requireAuth, async (req, r
         next(e);
     }
 });
+// Sare UPI app buttons: docs me type ka app enum nahi hai, lekin
+// check-payment-status transaction.query_url (upi:// intent) deta hai.
+// Wahi intent apne page par app-wise kholte hain; confirm status-check se hi.
+exports.api.post('/bookings/:id/jadupe-app-links', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
+        if (!b)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        if (b.paymentStatus === 'paid')
+            return ok(res, { alreadyPaid: true, booking: (0, payment_service_1.bookingSummary)(b) });
+        const parlor = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
+        const cfg = (0, gateway_service_1.jadupeConfig)(parlor);
+        if (!cfg)
+            return res.status(503).json({ error: 'GATEWAY_DISABLED', message: 'JaduPe band hai — QR se pay karo' });
+        const { attempt, expired } = await (0, payment_service_1.getOrCreatePaymentAttempt)(b, parlor);
+        if (expired)
+            return res.status(410).json({ error: 'ATTEMPT_EXPIRED', message: 'Payment window khatam — dobara booking karo' });
+        if (!(attempt.paymentProvider === 'jadupe' && attempt.gatewayOrderId)) {
+            const customer = await models_1.User.findById(req.user.id).select('name email phone phoneSet').lean();
+            const site = (env_1.env.siteUrl || 'https://novyx.novyx-gaming.workers.dev').replace(/\/$/, '');
+            const txn = await (0, gateway_service_1.createJadupeTransaction)(cfg.token, { amountPaise: attempt.amountPaise,
+                name: customer?.name || '', email: customer?.email || '', mobile: customer?.phoneSet ? customer.phone : '',
+                redirectUrl: `${site}/payment/${b._id}` });
+            attempt.paymentProvider = 'jadupe';
+            attempt.paymentMethod = 'JADUPE';
+            attempt.gatewayOrderId = txn.txnId;
+            attempt.gatewayCheckoutUrl = txn.paymentLink;
+            attempt.gatewayStatus = 'CREATED';
+            attempt.gatewayUpdatedAt = new Date();
+            await attempt.save();
+            if (!(await models_1.Payment.findOne({ providerOrderId: txn.txnId })))
+                await models_1.Payment.create({ bookingId: b._id, userId: req.user.id, provider: 'jadupe', providerOrderId: txn.txnId, amount: attempt.amountPaise / 100, status: 'created', method: 'JaduPe', kind: 'collection', channel: 'online', idempotencyKey: `jadupe-order:${txn.txnId}` });
+        }
+        const txn = await (0, gateway_service_1.checkJadupeStatus)(cfg.token, attempt.gatewayOrderId);
+        const queryUrl = String(txn.query_url || '');
+        const m = queryUrl.match(/^upi:\/\/pay\?(.+)$/i);
+        const am = m ? new URLSearchParams(m[1]).get('am') : null;
+        if (!m || Math.round(parseFloat(String(am)) * 100) !== Math.round(attempt.amountPaise))
+            return ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, upiQuery: null, amountPaise: attempt.amountPaise, message: 'App link nahi mila — Pay Now ya QR se pay karo' });
+        res.set('Cache-Control', 'no-store');
+        ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, upiQuery: m[1], amountPaise: attempt.amountPaise });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 // Web SDK session: token public config me nahi, sirf booking owner ko
 // authenticated endpoint se milta hai (SDK ko client token chahiye).
 exports.api.post('/bookings/:id/jadupe-sdk-session', auth_1.requireAuth, async (req, res, next) => {
