@@ -521,9 +521,19 @@ exports.api.post('/bookings/:id/jadupe-order', auth_1.requireAuth, async (req, r
         next(e);
     }
 });
-// Sare UPI app buttons: docs me type ka app enum nahi hai, lekin
-// check-payment-status transaction.query_url (upi:// intent) deta hai.
-// Wahi intent apne page par app-wise kholte hain; confirm status-check se hi.
+// Dusre UPI apps gateway ke ANDAR hi: official docs (PDF + Postman,
+// 2026-12-21) me sirf 3 API hain aur type ka sirf "any" example hai —
+// app-wise type enum documented NAHI hai. Lekin check-payment-status ka
+// asal response transaction ke saath app-specific provider links deta hai:
+// phonepe_query_url (phonepe://native?data=... p2p checkout) aur
+// paytm_query_url (paytmmp://cash_wallet?...&featuretype=money_transfer).
+// Hosted payment page bhi yahi links use karta hai (GPay ke liye wahan
+// bhi sirf QR share/scan hai, deep link nahi). Generic upi://pay intent
+// (query_url) package-wise kholne par payer app "merchant not accepting"
+// deta hai (owner phone test 2026-12-21) — isliye generic intent buttons
+// NAHI diye jate. Yahan sirf provider ke diye app links verbatim jate
+// hain, usi gateway transaction se jude, confirm webhook trigger +
+// status-check (exact amount + txn) se hi hota hai.
 exports.api.post('/bookings/:id/jadupe-app-links', auth_1.requireAuth, async (req, res, next) => {
     try {
         const b = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id });
@@ -564,9 +574,16 @@ exports.api.post('/bookings/:id/jadupe-app-links', auth_1.requireAuth, async (re
         const m = queryUrl.match(/^upi:\/\/pay\?(.+)$/i);
         const am = m ? new URLSearchParams(m[1]).get('am') : null;
         if (!m || Math.round(parseFloat(String(am)) * 100) !== Math.round(attempt.amountPaise))
-            return ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, upiQuery: null, amountPaise: attempt.amountPaise, message: 'App link nahi mila — Pay Now ya QR se pay karo' });
+            return ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, appLinks: null, amountPaise: attempt.amountPaise, message: 'App link nahi mila — Pay Now ya QR se pay karo' });
+        // Provider ke app-specific links, sirf expected scheme wale hi pass karo.
+        const phonepeUrl = String(txn.phonepe_query_url || '');
+        const paytmUrl = String(txn.paytm_query_url || '');
+        const appLinks = {
+            phonepe: phonepeUrl.startsWith('phonepe://native?') ? phonepeUrl : null,
+            paytm: paytmUrl.startsWith('paytmmp://cash_wallet?') ? paytmUrl : null,
+        };
         res.set('Cache-Control', 'no-store');
-        ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, upiQuery: m[1], paymentLink: attempt.gatewayCheckoutUrl || '', amountPaise: attempt.amountPaise });
+        ok(res, { provider: 'jadupe', txnId: attempt.gatewayOrderId, appLinks, paymentLink: attempt.gatewayCheckoutUrl || '', amountPaise: attempt.amountPaise });
     }
     catch (e) {
         next(e);

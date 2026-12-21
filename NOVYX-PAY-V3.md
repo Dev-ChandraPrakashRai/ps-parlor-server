@@ -21,15 +21,22 @@
   page + webhook trigger par server status API se hota hai; SDK txn
   attempt se webhook par exact-amount + ek hi awaiting attempt match
   se attach hota hai, ambiguity par confirm nahi.
-- SECONDARY (phone par abhi confirm nahi): apne page ke app buttons —
-  Route A (generic UPI intent): JaduPe transaction ke status API
-  `query_url` se standard `upi://pay?...` intent milta hai. NOVYX apne
-  page par wahi intent app-package wise kholta hai (PhonePe, Google Pay,
-  Paytm, BHIM, Navi, Amazon Pay, CRED, WhatsApp, Other UPI) +
-  generic chooser fallback. Ye provider-issued transaction reference aur
-  amount preserve karta hai.
-- Route B (app-specific identifiers): JaduPe docs me nahi hai — invent
-  nahi kiya.
+- SECONDARY (gateway ke andar dusre apps, 2026-12-21 documents se verify):
+  official PDF + Postman collection me sirf 3 API hain (transactions/create,
+  check-payment-status, check-plan-details) aur `type` ka sirf `"any"`
+  example hai — app-wise type enum documented nahi hai. Generic
+  `upi://pay` intent (status API ka `query_url`) package-wise kholne par
+  payer app "merchant not accepting payments" deta hai (owner phone test
+  2026-12-21) — isliye generic intent buttons hataye gaye. Lekin status
+  API ka asal response usi transaction ke app-specific provider links
+  deta hai: `phonepe_query_url` (phonepe://native p2p checkout) aur
+  `paytm_query_url` (paytmmp://cash_wallet + featuretype=money_transfer);
+  hosted payment page bhi yahi use karta hai. NOVYX payment page par
+  "Pay with other app" se yahi do buttons khulte hain, usi gateway
+  transaction se jude — confirm webhook trigger + status API (exact
+  amount + txn) se auto hota hai. Google Pay ke liye hosted page par bhi
+  sirf QR share/scan hai, deep link nahi — NOVYX par bhi GPay = QR scan.
+  BHIM/Navi/CRED/WhatsApp ke provider links gateway deta hi nahi.
 - Route C (provider dynamic QR): JaduPe QR documented nahi hai. QR NOVYX
   ka apna exact-amount UPI QR hai (recipient VPA par), jo two-sided
   observer/admin verify se confirm hota hai — JaduPe webhook se nahi.
