@@ -46,7 +46,7 @@ async function confirmByOrder(orderId:string,amountPaise:number,deliveryId:strin
 gatewayWebhook.post('/gateway/:provider',express.raw({type:'*/*',limit:'256kb'}),async(req,res)=>{
   try{
     const provider=String(req.params.provider||'').toLowerCase();
-    if(!['paytm','razorpay','jadupe'].includes(provider)) return res.status(404).json({error:'UNKNOWN_PROVIDER'});
+    if(!['paytm','razorpay'].includes(provider)) return res.status(404).json({error:'UNKNOWN_PROVIDER'});
     const gw=await loadGateway(provider);
     if(!gw) return res.status(503).json({error:'GATEWAY_DISABLED',message:'Gateway band hai — QR + manual verify chal raha hai'});
     const raw:Buffer=Buffer.isBuffer(req.body)?req.body:Buffer.from('');
