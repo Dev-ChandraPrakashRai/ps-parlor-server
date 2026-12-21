@@ -70,3 +70,15 @@ Booking paid tabhi jab: server status API success + exact amount +
 txn id match (JaduPe), YA customer claim + signed observer credit exact
 match (two-sided), YA admin paisa check karke Mark Paid kare.
 Browser redirect, app khulna, ya webhook akela — kabhi proof nahi.
+
+## Final simplification (2026-12-21 owner order)
+PhonePe provider link kaam kiya lekin usse turant auto-confirm nahi hua;
+Pay Now (SDK) par turant verify + booking confirm hua. Owner order par
+payment page par ab sirf branded summary + bada Pay Now button hai —
+"Pay with other app" (PhonePe/Paytm), QR scan, Save/Share QR, Copy UPI ID
+aur manual "Maine Payment Kar Diya" page se hata diye gaye. Backend
+(webhook trigger, server status check, two-sided observer, admin verify,
+jadupe-app-links endpoint) andar bane hue hain, delete nahi hue.
+Auto-confirm poll tez kiya: payment page status + jadupe-verify har 3s,
+return page har 2.5s, page par wapas aate hi turant verify. Admin sync
+pehle se 3s visible poll par hai.
