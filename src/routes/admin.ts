@@ -15,6 +15,7 @@ import {publicGatewayConfig,specStateOf} from '../services/gateway.service';
 import {toMinutes,toHHMM} from '../utils/time';
 import {validateReviewUrl} from '../services/review.service';
 import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
+import {isPinterestPinUrl,resolvePinterestCover,PinterestCoverError} from '../services/pinterest-cover.service';
 
 // ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
 // One FIXED Admin ID + Password, embedded in backend code config
@@ -292,10 +293,27 @@ async function syncGta6ShowcaseFromGame(g:any){
   if(parlor){ parlor.gta6Rate=total; await parlor.save(); }
   await GamingExperience.updateOne({slug:'gta6'},{$set:{pricePerHourPerPersonPaise:total*100,status:g.status,isActive:true}});
 }
-admin.post('/games',async(req,res,next)=>{try{ const g=await Game.create(gameFields(req.body||{})); ok(res,g); }catch(e){next(e)}});
+// Cover me Pinterest pin link aaye to photo khud nikalo; direct image link
+// waise hi rehta hai. Resolve fail = saaf error, galat cover save nahi hota.
+async function resolveCoverField(body:any):Promise<{cover?:string}|{error:string}>{
+  const cover=body?.cover||body?.image;
+  if(!cover||!isPinterestPinUrl(cover)) return {};
+  try{ return {cover:await resolvePinterestCover(String(cover))}; }
+  catch(e){ return {error:e instanceof PinterestCoverError?e.message:'Pinterest se photo nahi aa payi. Photo ka direct link dalo.'}; }
+}
+admin.post('/games/resolve-cover',async(req,res,next)=>{try{
+  const url=String(req.body?.url||'');
+  if(!isPinterestPinUrl(url)) return res.status(400).json({error:'NOT_PINTEREST_PIN',message:'Ye Pinterest pin link nahi lag raha. Pin khol kar uska link copy karo (pinterest.com/pin/… ya pin.it/…).'});
+  ok(res,{cover:await resolvePinterestCover(url)});
+}catch(e){ if(e instanceof PinterestCoverError) return res.status(400).json({error:e.code,message:e.message}); next(e); }});
+admin.post('/games',async(req,res,next)=>{try{
+  const rc=await resolveCoverField(req.body||{}); if('error' in rc) return res.status(400).json({error:'PINTEREST_COVER_FAILED',message:rc.error});
+  const g=await Game.create(gameFields({...req.body,...rc})); ok(res,g);
+}catch(e){next(e)}});
 admin.put('/games/:id',async(req,res,next)=>{try{
   const g:any=await Game.findById(req.params.id); if(!g) return res.status(404).json({error:'NOT_FOUND'});
-  const f=gameFields(req.body||{}); for(const k of Object.keys(f)) if((f as any)[k]!==undefined) g[k]=(f as any)[k];
+  const rc=await resolveCoverField(req.body||{}); if('error' in rc) return res.status(400).json({error:'PINTEREST_COVER_FAILED',message:rc.error});
+  const f=gameFields({...req.body,...rc}); for(const k of Object.keys(f)) if((f as any)[k]!==undefined) g[k]=(f as any)[k];
   await g.save(); await syncGta6ShowcaseFromGame(g).catch(()=>{}); ok(res,g);
 }catch(e){next(e)}});
 admin.delete('/games/:id',async(req,res,next)=>{try{ const g:any=await Game.findById(req.params.id); if(!g) return res.status(404).json({error:'NOT_FOUND'}); await g.deleteOne(); ok(res,{deleted:true}); }catch(e){next(e)}});

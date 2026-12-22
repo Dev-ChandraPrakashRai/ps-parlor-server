@@ -24,6 +24,7 @@ const gateway_service_1 = require("../services/gateway.service");
 const time_1 = require("../utils/time");
 const review_service_1 = require("../services/review.service");
 const adminAuth_1 = require("../middleware/adminAuth");
+const pinterest_cover_service_1 = require("../services/pinterest-cover.service");
 // ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
 // One FIXED Admin ID + Password, embedded in backend code config
 // (src/config/admin.config.ts) — never in the frontend bundle, no signup,
@@ -519,19 +520,53 @@ async function syncGta6ShowcaseFromGame(g) {
     }
     await models_1.GamingExperience.updateOne({ slug: 'gta6' }, { $set: { pricePerHourPerPersonPaise: total * 100, status: g.status, isActive: true } });
 }
-exports.admin.post('/games', async (req, res, next) => { try {
-    const g = await models_1.Game.create(gameFields(req.body || {}));
-    ok(res, g);
+// Cover me Pinterest pin link aaye to photo khud nikalo; direct image link
+// waise hi rehta hai. Resolve fail = saaf error, galat cover save nahi hota.
+async function resolveCoverField(body) {
+    const cover = body?.cover || body?.image;
+    if (!cover || !(0, pinterest_cover_service_1.isPinterestPinUrl)(cover))
+        return {};
+    try {
+        return { cover: await (0, pinterest_cover_service_1.resolvePinterestCover)(String(cover)) };
+    }
+    catch (e) {
+        return { error: e instanceof pinterest_cover_service_1.PinterestCoverError ? e.message : 'Pinterest se photo nahi aa payi. Photo ka direct link dalo.' };
+    }
 }
-catch (e) {
-    next(e);
-} });
+exports.admin.post('/games/resolve-cover', async (req, res, next) => {
+    try {
+        const url = String(req.body?.url || '');
+        if (!(0, pinterest_cover_service_1.isPinterestPinUrl)(url))
+            return res.status(400).json({ error: 'NOT_PINTEREST_PIN', message: 'Ye Pinterest pin link nahi lag raha. Pin khol kar uska link copy karo (pinterest.com/pin/… ya pin.it/…).' });
+        ok(res, { cover: await (0, pinterest_cover_service_1.resolvePinterestCover)(url) });
+    }
+    catch (e) {
+        if (e instanceof pinterest_cover_service_1.PinterestCoverError)
+            return res.status(400).json({ error: e.code, message: e.message });
+        next(e);
+    }
+});
+exports.admin.post('/games', async (req, res, next) => {
+    try {
+        const rc = await resolveCoverField(req.body || {});
+        if ('error' in rc)
+            return res.status(400).json({ error: 'PINTEREST_COVER_FAILED', message: rc.error });
+        const g = await models_1.Game.create(gameFields({ ...req.body, ...rc }));
+        ok(res, g);
+    }
+    catch (e) {
+        next(e);
+    }
+});
 exports.admin.put('/games/:id', async (req, res, next) => {
     try {
         const g = await models_1.Game.findById(req.params.id);
         if (!g)
             return res.status(404).json({ error: 'NOT_FOUND' });
-        const f = gameFields(req.body || {});
+        const rc = await resolveCoverField(req.body || {});
+        if ('error' in rc)
+            return res.status(400).json({ error: 'PINTEREST_COVER_FAILED', message: rc.error });
+        const f = gameFields({ ...req.body, ...rc });
         for (const k of Object.keys(f))
             if (f[k] !== undefined)
                 g[k] = f[k];
