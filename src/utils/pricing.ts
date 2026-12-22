@@ -19,6 +19,19 @@ export function quotePaise(ratePerHourPerPersonPaise:number,hours:number,playerC
 // console rate + selected game extra(s). Game extra 0 = included.
 export const gameExtraPerHour=(games:any[]=[])=>
   games.reduce((s,g)=>s+Math.max(0,+g?.pricePerHour||0),0);
+// Game players lock (2026-12-22): admin har game me players set karta hai
+// (dropdown 1-4); booking me slot ke players wahi honge, user badal nahi
+// sakta. Purane game (players field nahi) ke liye multiplayer text ka
+// bada number ("1-2 players" -> 2) set players mana jata hai.
+export function gamePlayersOf(g:any):number{
+  const p=Math.floor(+g?.players||0);
+  if(p>=1) return Math.min(4,p);
+  const nums=String(g?.multiplayer||'').match(/\d+/g)?.map(Number)||[];
+  if(nums.length) return Math.min(4,Math.max(1,Math.max(...nums)));
+  return 1;
+}
+export const lockedPlayerCount=(games:any[]=[])=>
+  games.length?gamePlayersOf(games[0]):null;
 export const DURATIONS_HOURS=[0.5,1,1.5,2,2.5,3];
 export const isValidDurationHours=(h:any)=>DURATIONS_HOURS.includes(+h);
 export const EXTEND_MINUTES=[30,60,90,120];

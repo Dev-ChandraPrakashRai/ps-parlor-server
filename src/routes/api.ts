@@ -6,7 +6,7 @@ import {slotsFor,createHold,stationsAvailability,flexibleAvailability} from '../
 import {findOrCreateEmailUser,normalizeEmail} from '../services/google-user.service';
 import {isValidWalkinCode} from '../services/walkin.service';
 import {notifyAdminPush} from '../services/push.service'; import {paymentDetectedFor,tryTwoSidedAutoConfirm} from '../services/connect.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
-import {extendBooking} from '../services/admin-booking.service';
+import {extendBooking} from '../services/admin-booking.service'; import {gamePlayersOf} from '../utils/pricing';
 import {buildUpiUri,buildUpiQueries,resolvePaymentConfig,getOrCreatePaymentAttempt,paymentStatusFor,claimUpiPayment,bookingSummary,amountPaiseOf,verifyPayment} from '../services/payment.service';
 import {razorpayConfig,publicRazorpay,publicGateway,createRazorpayOrder,fetchRazorpayPayment,verifyRazorpayCheckout,jadupeConfig,createJadupeTransaction,checkJadupeStatus,jadupePaymentConfirmed,specStateOf} from '../services/gateway.service';
 export const api=Router(); const ok=(res:any,d:any)=>res.json({data:d});
@@ -52,7 +52,7 @@ api.get('/parlors/:id/games',async(_req,res,next)=>{try{ ok(res,await Game.find(
 api.get('/consoles',async(_req,res,next)=>{try{ ok(res,await ConsoleType.find({status:'active'})); }catch(e){next(e)}});
 api.get('/experiences',async(_req,res,next)=>{try{ pub(res,10); ok(res,await listExperiences()); }catch(e){next(e)}});
 api.post('/bookings/quote',requireAuth,async(req:Authed,res,next)=>{try{ ok(res,await quoteBooking(req.user!.id,req.body||{})); }catch(e){next(e)}});
-api.get('/games',async(req,res,next)=>{try{ const q:any={status:{$in:['active','coming_soon']}}; if(req.query.q) q.title=new RegExp(String(req.query.q),'i'); if(req.query.genre) q.genre=req.query.genre; if(req.query.console) q.consoleSlugs=req.query.console; pub(res,120); ok(res,await Game.find(q).lean()); }catch(e){next(e)}});
+api.get('/games',async(req,res,next)=>{try{ const q:any={status:{$in:['active','coming_soon']}}; if(req.query.q) q.title=new RegExp(String(req.query.q),'i'); if(req.query.genre) q.genre=req.query.genre; if(req.query.console) q.consoleSlugs=req.query.console; pub(res,120); ok(res,(await Game.find(q).lean()).map((g:any)=>({...g,players:gamePlayersOf(g)}))); }catch(e){next(e)}});
 api.get('/games/:id',async(req,res,next)=>{try{ ok(res,await Game.findById(req.params.id)); }catch(e){next(e)}});
 api.get('/offers',async(_req,res,next)=>{try{ pub(res,60); ok(res,await Coupon.find({active:true,endsAt:{$gte:new Date()}}).lean()); }catch(e){next(e)}});
 api.get('/availability',requireAuth,async(req,res,next)=>{try{ const {parlorId,stationId,date}=req.query as any; ok(res,await slotsFor(parlorId,stationId,date)); }catch(e){next(e)}});
@@ -88,7 +88,7 @@ api.post('/availability/hold',requireAuth,async(req:Authed,res,next)=>{try{ cons
  // pricing is always per-person: rate x hours x playerCount - coupon.
  if(!experienceId&&!experienceSlug){ const st:any=await GamingStation.findById(stationId).populate('consoleTypeId'); experienceSlug=st?.consoleTypeId?.slug; }
  const quote=await quoteBooking(req.user!.id,{experienceId,experienceSlug,durationHours:hours,playerCount:players,couponCode,gameIds:gameIds||[]});
- const hold:any=await createHold(req.user!.id,stationId,date,toMinutes(start),toMinutes(end),env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gameIds||[],quote,couponCode:quote?.couponCode||undefined});
+ const hold:any=await createHold(req.user!.id,stationId,date,toMinutes(start),toMinutes(end),env.holdMinutes,{experienceId,experienceSlug,playerCount:quote.playerCount,gameIds:gameIds||[],quote,couponCode:quote?.couponCode||undefined});
  (req as any).app.get('io')?.emit('hold:created',{stationId,date}); ok(res,{...hold.toObject(),quote});}catch(e){next(e)}});
 api.delete('/availability/hold/:id',requireAuth,async(req:Authed,res,next)=>{try{ await BookingHold.updateOne({_id:req.params.id,userId:req.user!.id},{$set:{status:'released'}}); ok(res,{released:true});}catch(e){next(e)}});
 api.post('/coupons/validate',requireAuth,async(req:Authed,res,next)=>{try{ ok(res,await validateCoupon(req.body.code,req.user!.id,req.body.subtotal)); }catch(e){next(e)}});

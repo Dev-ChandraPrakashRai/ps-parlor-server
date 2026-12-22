@@ -24,6 +24,7 @@ const walkin_service_1 = require("../services/walkin.service");
 const push_service_1 = require("../services/push.service");
 const connect_service_1 = require("../services/connect.service"); // admin PWA push, fire-and-forget, no phone/UTR in payload
 const admin_booking_service_1 = require("../services/admin-booking.service");
+const pricing_1 = require("../utils/pricing");
 const payment_service_1 = require("../services/payment.service");
 const gateway_service_1 = require("../services/gateway.service");
 exports.api = (0, express_1.Router)();
@@ -236,7 +237,7 @@ exports.api.get('/games', async (req, res, next) => { try {
     if (req.query.console)
         q.consoleSlugs = req.query.console;
     pub(res, 120);
-    ok(res, await models_1.Game.find(q).lean());
+    ok(res, (await models_1.Game.find(q).lean()).map((g) => ({ ...g, players: (0, pricing_1.gamePlayersOf)(g) })));
 }
 catch (e) {
     next(e);
@@ -324,7 +325,7 @@ exports.api.post('/availability/hold', auth_1.requireAuth, async (req, res, next
             experienceSlug = st?.consoleTypeId?.slug;
         }
         const quote = await (0, booking_service_1.quoteBooking)(req.user.id, { experienceId, experienceSlug, durationHours: hours, playerCount: players, couponCode, gameIds: gameIds || [] });
-        const hold = await (0, availability_service_1.createHold)(req.user.id, stationId, date, (0, time_1.toMinutes)(start), (0, time_1.toMinutes)(end), env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: players, gameIds: gameIds || [], quote, couponCode: quote?.couponCode || undefined });
+        const hold = await (0, availability_service_1.createHold)(req.user.id, stationId, date, (0, time_1.toMinutes)(start), (0, time_1.toMinutes)(end), env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: quote.playerCount, gameIds: gameIds || [], quote, couponCode: quote?.couponCode || undefined });
         req.app.get('io')?.emit('hold:created', { stationId, date });
         ok(res, { ...hold.toObject(), quote });
     }

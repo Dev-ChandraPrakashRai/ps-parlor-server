@@ -1,9 +1,9 @@
-import crypto from 'crypto'; import {Booking,BookingHold,ConsoleType,Coupon,GamingStation,Parlor,Game} from '../models'; import {applyCoupon,priceFor,quotePaise,gameExtraPerHour,isValidDurationHours} from '../utils/pricing'; import {resolveExperience,validateExperienceForStation} from './availability.service'; import {ratePaiseFor} from './experience.service'; import {publicSlugFor,validatePlayerCount,gameConsoleKey} from '../config/experiences'; import {bookingCode,qrToken} from '../utils/tokens'; import {isFree} from './availability.service'; import {toMinutes} from '../utils/time'; import {isValidWalkinCode} from './walkin.service'; import {istToUtc,validateInterval} from './flexible.service';
+import crypto from 'crypto'; import {Booking,BookingHold,ConsoleType,Coupon,GamingStation,Parlor,Game} from '../models'; import {applyCoupon,priceFor,quotePaise,gameExtraPerHour,lockedPlayerCount,isValidDurationHours} from '../utils/pricing'; import {resolveExperience,validateExperienceForStation} from './availability.service'; import {ratePaiseFor} from './experience.service'; import {publicSlugFor,validatePlayerCount,gameConsoleKey} from '../config/experiences'; import {bookingCode,qrToken} from '../utils/tokens'; import {isFree} from './availability.service'; import {toMinutes} from '../utils/time'; import {isValidWalkinCode} from './walkin.service'; import {istToUtc,validateInterval} from './flexible.service';
 export async function validateCoupon(code:string,userId:string,subtotal:number){ const c:any=await Coupon.findOne({code:code.toUpperCase(),active:true}); if(!c) return {valid:false,reason:'Invalid coupon'}; const now=new Date(); if(c.startsAt&&now<c.startsAt) return {valid:false,reason:'Coupon not started'}; if(c.endsAt&&now>c.endsAt) return {valid:false,reason:'Coupon expired'}; if(c.totalLimit&&c.usedCount>=c.totalLimit) return {valid:false,reason:'Coupon usage limit reached'}; const used=c.usedBy.filter((u:any)=>String(u)===userId).length; if(used>=(c.perUserLimit||1)) return {valid:false,reason:'You have already used this coupon'}; const r=applyCoupon(subtotal,c); return {...r,coupon:c}; }
 export async function quoteBooking(userId:string,opts:{experienceId?:string;experienceSlug?:string;durationHours:number;playerCount:number;couponCode?:string;gameId?:string;gameIds?:string[]}){
  const exp=await resolveExperience(opts.experienceSlug||opts.experienceId);
  if(!exp) throw Object.assign(new Error('Experience required'),{status:400,code:'EXPERIENCE_REQUIRED'});
- const hours=+opts.durationHours||0; const players=validatePlayerCount(opts.playerCount??1);
+ const hours=+opts.durationHours||0; let players=validatePlayerCount(opts.playerCount??1);
  if(!isValidDurationHours(hours)) throw Object.assign(new Error('Duration 30 min ke steps me 30 min se 3 ghante tak ho sakta hai'),{status:400,code:'DURATION_INVALID'});
  if(players<(exp.minPlayers||1)||players>(exp.maxPlayers||4)) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${exp.maxPlayers||4} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
  // Live console rate: PS5/PS4 from console price, wheel from parlor rate.
@@ -20,8 +20,10 @@ export async function quoteBooking(userId:string,opts:{experienceId?:string;expe
    if(wrong) throw Object.assign(new Error(wrong.title+' is console par available nahi hai'),{status:400,code:'GAME_INCOMPATIBLE'});
    const notActive=games.find((g:any)=>g.status!=='active');
    if(notActive) throw Object.assign(new Error(notActive.title+(notActive.status==='coming_soon'?' abhi coming soon hai — booking jald start hogi':' abhi available nahi hai')),{status:422,code:'GAME_UNAVAILABLE'});
-   const tooMany=games.find((g:any)=>(g.maxPlayers||4)<players);
-   if(tooMany) throw Object.assign(new Error(tooMany.title+' me maximum '+(tooMany.maxPlayers||4)+' players supported hain'),{status:400,code:'GAME_PLAYER_LIMIT'});
+   // Players game decide karta hai: admin ne game me jitne set kiye,
+   // slot me utne hi — bheja hua playerCount ignore hota hai.
+   players=lockedPlayerCount(games)??players;
+   if(players<(exp.minPlayers||1)||players>(exp.maxPlayers||4)) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${exp.maxPlayers||4} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
  }
  const gameRatePaise=Math.round(gameExtraPerHour(games)*100);
  const ratePaise=consoleRatePaise+gameRatePaise;
@@ -44,11 +46,12 @@ export async function createBookingFromHold(userId:string,holdId:string,opts:{ga
  // NOVYX: playerCount/experienceSlug may arrive on the booking body;
  // absent values fall back to the hold. A change re-quotes (and re-validates
  // station compatibility) instead of silently keeping the hold snapshot.
- const wantPlayers=opts.playerCount!=null?validatePlayerCount(opts.playerCount):(hold.playerCount||1);
+ let wantPlayers=opts.playerCount!=null?validatePlayerCount(opts.playerCount):(hold.playerCount||1);
  const wantSlug=opts.experienceSlug||opts.experienceId||hold.experienceSlug;
  const wantGameIds=(opts.gameIds||hold.gameIds||[]).map(String);
  const holdGameIds=(hold.gameIds||[]).map(String);
  const gamesChanged=wantGameIds.length!==holdGameIds.length||wantGameIds.some((id:string)=>!holdGameIds.includes(id));
+ if(wantGameIds.length){ const gs:any[]=await Game.find({_id:{$in:wantGameIds}}).lean(); const locked=lockedPlayerCount(gs); if(locked) wantPlayers=locked; }
  if(wantSlug&&(wantPlayers!==(hold.playerCount||1)||gamesChanged||publicSlugFor(String(wantSlug))!==publicSlugFor(String(hold.experienceSlug||''))||hold.totalPaise==null||(opts.couponCode&&opts.couponCode.toUpperCase()!==(hold.couponCode||'').toUpperCase()))){
    const exp=await resolveExperience(String(wantSlug));
    await validateExperienceForStation(exp,String(hold.stationId),wantPlayers,wantGameIds);

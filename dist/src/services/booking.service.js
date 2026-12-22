@@ -31,7 +31,7 @@ async function quoteBooking(userId, opts) {
     if (!exp)
         throw Object.assign(new Error('Experience required'), { status: 400, code: 'EXPERIENCE_REQUIRED' });
     const hours = +opts.durationHours || 0;
-    const players = (0, experiences_1.validatePlayerCount)(opts.playerCount ?? 1);
+    let players = (0, experiences_1.validatePlayerCount)(opts.playerCount ?? 1);
     if (!(0, pricing_1.isValidDurationHours)(hours))
         throw Object.assign(new Error('Duration 30 min ke steps me 30 min se 3 ghante tak ho sakta hai'), { status: 400, code: 'DURATION_INVALID' });
     if (players < (exp.minPlayers || 1) || players > (exp.maxPlayers || 4))
@@ -53,9 +53,11 @@ async function quoteBooking(userId, opts) {
         const notActive = games.find((g) => g.status !== 'active');
         if (notActive)
             throw Object.assign(new Error(notActive.title + (notActive.status === 'coming_soon' ? ' abhi coming soon hai — booking jald start hogi' : ' abhi available nahi hai')), { status: 422, code: 'GAME_UNAVAILABLE' });
-        const tooMany = games.find((g) => (g.maxPlayers || 4) < players);
-        if (tooMany)
-            throw Object.assign(new Error(tooMany.title + ' me maximum ' + (tooMany.maxPlayers || 4) + ' players supported hain'), { status: 400, code: 'GAME_PLAYER_LIMIT' });
+        // Players game decide karta hai: admin ne game me jitne set kiye,
+        // slot me utne hi — bheja hua playerCount ignore hota hai.
+        players = (0, pricing_1.lockedPlayerCount)(games) ?? players;
+        if (players < (exp.minPlayers || 1) || players > (exp.maxPlayers || 4))
+            throw Object.assign(new Error(`Players ${exp.minPlayers || 1}-${exp.maxPlayers || 4} ke beech hone chahiye`), { status: 422, code: 'PLAYER_COUNT_INVALID' });
     }
     const gameRatePaise = Math.round((0, pricing_1.gameExtraPerHour)(games) * 100);
     const ratePaise = consoleRatePaise + gameRatePaise;
@@ -101,11 +103,17 @@ async function createBookingFromHold(userId, holdId, opts) {
     // NOVYX: playerCount/experienceSlug may arrive on the booking body;
     // absent values fall back to the hold. A change re-quotes (and re-validates
     // station compatibility) instead of silently keeping the hold snapshot.
-    const wantPlayers = opts.playerCount != null ? (0, experiences_1.validatePlayerCount)(opts.playerCount) : (hold.playerCount || 1);
+    let wantPlayers = opts.playerCount != null ? (0, experiences_1.validatePlayerCount)(opts.playerCount) : (hold.playerCount || 1);
     const wantSlug = opts.experienceSlug || opts.experienceId || hold.experienceSlug;
     const wantGameIds = (opts.gameIds || hold.gameIds || []).map(String);
     const holdGameIds = (hold.gameIds || []).map(String);
     const gamesChanged = wantGameIds.length !== holdGameIds.length || wantGameIds.some((id) => !holdGameIds.includes(id));
+    if (wantGameIds.length) {
+        const gs = await models_1.Game.find({ _id: { $in: wantGameIds } }).lean();
+        const locked = (0, pricing_1.lockedPlayerCount)(gs);
+        if (locked)
+            wantPlayers = locked;
+    }
     if (wantSlug && (wantPlayers !== (hold.playerCount || 1) || gamesChanged || (0, experiences_1.publicSlugFor)(String(wantSlug)) !== (0, experiences_1.publicSlugFor)(String(hold.experienceSlug || '')) || hold.totalPaise == null || (opts.couponCode && opts.couponCode.toUpperCase() !== (hold.couponCode || '').toUpperCase()))) {
         const exp = await (0, availability_service_1.resolveExperience)(String(wantSlug));
         await (0, availability_service_1.validateExperienceForStation)(exp, String(hold.stationId), wantPlayers, wantGameIds);

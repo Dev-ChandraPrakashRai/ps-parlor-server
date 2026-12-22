@@ -16,6 +16,7 @@ import {toMinutes,toHHMM} from '../utils/time';
 import {validateReviewUrl} from '../services/review.service';
 import {adminLogin,adminSessionInfo,adminActivity,adminLogout,requireAdmin} from '../middleware/adminAuth';
 import {isPinterestPinUrl,resolvePinterestCover,PinterestCoverError} from '../services/pinterest-cover.service';
+import {gamePlayersOf} from '../utils/pricing';
 
 // ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
 // One FIXED Admin ID + Password, embedded in backend code config
@@ -196,7 +197,7 @@ admin.post('/walkin-bookings',async(req,res,next)=>{try{
   const quote=await quoteBooking(String(user._id),{experienceId,experienceSlug,durationHours:(eMin-sMin)/60,playerCount:players,couponCode:couponCode||undefined,gameIds:gIds||[]});
   let hold:any;
   try{
-    hold=await createHold(String(user._id),stationId,date,sMin,eMin,env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gIds||[],quote,couponCode:quote.couponCode||undefined,startMode:startNow?'START_NOW':'SCHEDULED',skipPastCheck:!!startNow});
+    hold=await createHold(String(user._id),stationId,date,sMin,eMin,env.holdMinutes,{experienceId,experienceSlug,playerCount:quote.playerCount,gameIds:gIds||[],quote,couponCode:quote.couponCode||undefined,startMode:startNow?'START_NOW':'SCHEDULED',skipPastCheck:!!startNow});
   }catch(e:any){
     if(e?.code==='SLOT_TAKEN'){
       // Conflict: offer other stations that fit + this station's next free.
@@ -269,7 +270,7 @@ admin.put('/consoles/:id',async(req,res,next)=>{try{
 }catch(e){next(e)}});
 
 // ── games ───────────────────────────────────────────────────────────────────
-admin.get('/games',async(_req,res,next)=>{try{ ok(res,await Game.find().sort({title:1})); }catch(e){next(e)}});
+admin.get('/games',async(_req,res,next)=>{try{ ok(res,(await Game.find().sort({title:1}).lean()).map((g:any)=>({...g,players:gamePlayersOf(g)}))); }catch(e){next(e)}});
 // pricePerHour = console rate ke UPAR extra/hr/person (0 = included).
 // status: active | coming_soon | hidden (purana 'inactive' -> hidden).
 // consoleSlugs: ps4 | ps5 | wheel (Steering Wheel).
@@ -277,11 +278,13 @@ const gameFields=(b:any)=>{
   const rawStatus=b.status||'active';
   const status=rawStatus==='inactive'?'hidden':rawStatus;
   const slugs=(b.consoleSlugs||(Array.isArray(b.platforms)?b.platforms.map((p:string)=>String(p).toLowerCase()):undefined));
-  return {title:b.title,description:b.description,genre:b.genre,cover:b.cover||b.image,multiplayer:b.multiplayer,featured:b.featured,
+  const players=b.players!=null?Math.min(4,Math.max(1,Math.floor(+b.players||1))):undefined;
+  return {title:b.title,description:b.description,genre:b.genre,cover:b.cover||b.image,players,
+    multiplayer:players!=null?(players===1?'1 player':players+' players'):b.multiplayer,featured:b.featured,
     status:['active','coming_soon','hidden'].includes(status)?status:'active',
     pricePerHour:b.pricePerHour!=null?Math.max(0,Math.round(+b.pricePerHour||0)):undefined,
-    minPlayers:b.minPlayers!=null?Math.max(1,+b.minPlayers||1):undefined,
-    maxPlayers:b.maxPlayers!=null?Math.min(4,Math.max(1,+b.maxPlayers||4)):undefined,
+    minPlayers:players??(b.minPlayers!=null?Math.max(1,+b.minPlayers||1):undefined),
+    maxPlayers:players??(b.maxPlayers!=null?Math.min(4,Math.max(1,+b.maxPlayers||4)):undefined),
     consoleSlugs:Array.isArray(slugs)?slugs.map((s:any)=>s==='steering-wheel'?'wheel':String(s)).filter((s:string)=>['ps4','ps5','wheel'].includes(s)):undefined};
 };
 // GTA VI game <-> GTA6 showcase card ek hi sachai: game extra badle to

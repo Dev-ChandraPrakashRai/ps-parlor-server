@@ -1,5 +1,6 @@
 import {Booking,BookingHold,GamingStation,Parlor,GamingExperience,Game} from '../models'; import {generateSlots,overlaps,isPastSlot,holdExpired} from '../utils/time'; import {dbSlugFor,publicSlugFor,validatePlayerCount,defFor,resolveExperienceStatus,gameConsoleKey} from '../config/experiences'; import {stationSupportsExperience} from './experience.service';
 import {istParts,istToUtc,suggestedStarts,validateInterval,fmtMin,OPEN_MIN,CLOSE_MIN} from './flexible.service';
+import {lockedPlayerCount} from '../utils/pricing';
 import {toMinutes} from '../utils/time';
 // In-memory lock serialises hold creation per station+date in a single process; with Mongo replica-set the same check runs inside a transaction (see createHold). Both together prevent double-booking.
 const locks=new Map<string,Promise<any>>();
@@ -96,7 +97,6 @@ export async function validateExperienceForStation(exp:any,stationId:string,play
    // PS5 station with the steering-wheel equipment flag (Station 1).
    if(!stationSupportsExperience(exp.slug,st,exp)) throw Object.assign(new Error('Ye station is experience ke liye compatible nahi hai'),{status:422,code:'STATION_INCOMPATIBLE'});
    const maxP=Math.min(exp.maxPlayers||4,st.capacity||4);
-   if(playerCount<(exp.minPlayers||1)||playerCount>maxP) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${maxP} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
    if(gameIds.length){
      // Game ka console assignment (consoleSlugs) authoritative hai —
      // admin Games page se badalta hai, compatibleGameIds purana snapshot hai.
@@ -107,9 +107,11 @@ export async function validateExperienceForStation(exp:any,stationId:string,play
      if(wrong) throw Object.assign(new Error(wrong.title+' is console par available nahi hai'),{status:400,code:'GAME_INCOMPATIBLE'});
      const notActive=gs.find(g=>g.status!=='active');
      if(notActive) throw Object.assign(new Error(notActive.title+(notActive.status==='coming_soon'?' abhi coming soon hai — booking jald start hogi':' abhi available nahi hai')),{status:422,code:'GAME_UNAVAILABLE'});
-     const tooMany=gs.find(g=>(g.maxPlayers||4)<playerCount);
-     if(tooMany) throw Object.assign(new Error(tooMany.title+' me maximum '+(tooMany.maxPlayers||4)+' players supported hain'),{status:400,code:'GAME_PLAYER_LIMIT'});
-   }
+     // Players game ke set number par lock: bheja count ignore, sirf
+     // station capacity / experience range se check hota hai.
+     const locked=lockedPlayerCount(gs)??playerCount;
+     if(locked<(exp.minPlayers||1)||locked>maxP) throw Object.assign(new Error(`Is game me ${locked} players set hain — ye station/experience ${exp.minPlayers||1}-${maxP} players ke liye hai`),{status:422,code:'PLAYER_COUNT_INVALID'});
+   } else if(playerCount<(exp.minPlayers||1)||playerCount>maxP) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${maxP} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
  }
  return st;
 }
@@ -122,7 +124,7 @@ export async function createHold(userId:string,stationId:string,date:string,sMin
    else if(eMin>toMinutes(parlor?.closeTime||'23:00')) throw Object.assign(new Error('Session band hone ke time se pehle khatam hona chahiye — chhota duration chuno'),{status:422,code:'ENDS_AFTER_CLOSING'});
    if(!(await isFree(stationId,date,sMin,eMin))) throw Object.assign(new Error('Slot already reserved'),{status:409,code:'SLOT_TAKEN'});
    const exp=await resolveExperience(opts.experienceSlug||opts.experienceId);
-   const playerCount=validatePlayerCount(opts.playerCount??1);
+   const playerCount=validatePlayerCount(opts.quote?.playerCount??opts.playerCount??1);
    const st=await validateExperienceForStation(exp,stationId,playerCount,opts.gameIds||[]);
    const q=opts.quote||{};
    const holdExpiry=new Date(Math.min(Date.now()+holdMinutes*60000,Math.max(Date.now()+120000,istToUtc(date,sMin).getTime())));

@@ -76,8 +76,8 @@ const admin_booking_service_2 = require("../src/services/admin-booking.service")
         station = await models_1.GamingStation.create({ parlorId: parlor._id, consoleTypeId: ct._id, name: 'PS5-01', capacity: 4 });
         await models_1.GamingExperience.create({ name: 'PS5', slug: 'ps5', pricePerHourPerPersonPaise: 12000, consoleSlug: 'ps5', status: 'active' });
         await models_1.GamingExperience.create({ name: 'GTA 6 Special', slug: 'gta6', pricePerHourPerPersonPaise: 15000, consoleSlug: 'ps5', status: 'active' });
-        gta = await models_1.Game.create({ title: 'GTA VI', slug: 'gta6', consoleSlugs: ['ps5'], pricePerHour: 30, status: 'active', maxPlayers: 2 });
-        fc = await models_1.Game.create({ title: 'FC 26', consoleSlugs: ['ps5'], pricePerHour: 0, status: 'active' });
+        gta = await models_1.Game.create({ title: 'GTA VI', slug: 'gta6', consoleSlugs: ['ps5'], pricePerHour: 30, status: 'active', players: 1 });
+        fc = await models_1.Game.create({ title: 'FC 26', consoleSlugs: ['ps5'], pricePerHour: 0, status: 'active', players: 2 });
         user = await models_1.User.create({ name: 'Test', phone: '9000000002', passwordHash: 'x' });
         date = new Date(Date.now() + 2 * 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     }, 60000);
@@ -89,6 +89,16 @@ const admin_booking_service_2 = require("../src/services/admin-booking.service")
         (0, vitest_1.expect)(q.ratePerHour).toBe(150);
         (0, vitest_1.expect)(q.total).toBe(225);
         (0, vitest_1.expect)(q.gameName).toBe('GTA VI');
+    });
+    (0, vitest_1.it)('players game par lock: bheja count ignore, game ke set players hi lage', async () => {
+        // GTA 6 me 1 player set hai — 4 bhejne par bhi total 150 hi
+        const q1 = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 4, gameIds: [String(gta._id)] });
+        (0, vitest_1.expect)(q1.playerCount).toBe(1);
+        (0, vitest_1.expect)(q1.total).toBe(150);
+        // FC 26 me 2 players set hain — 1 bhejne par bhi 2 ka total
+        const q2 = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 1, gameIds: [String(fc._id)] });
+        (0, vitest_1.expect)(q2.playerCount).toBe(2);
+        (0, vitest_1.expect)(q2.total).toBe(240);
     });
     (0, vitest_1.it)('quote included game = sirf console rate; gta6 console select reject', async () => {
         const q = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 2, gameIds: [String(fc._id)] });
@@ -119,5 +129,16 @@ const admin_booking_service_2 = require("../src/services/admin-booking.service")
         const again = await (0, admin_booking_service_2.extendBooking)(String(bk._id), { extraMinutes: 30 }, 'user', 'ext-1');
         (0, vitest_1.expect)(again.idempotent).toBe(true);
         (0, vitest_1.expect)(again.extraCharge).toBe(0);
+    });
+});
+(0, vitest_1.describe)('game players lock helper', () => {
+    (0, vitest_1.it)('players field 1-4 clamp, legacy multiplayer parse', () => {
+        (0, vitest_1.expect)((0, pricing_1.gamePlayersOf)({ players: 3 })).toBe(3);
+        (0, vitest_1.expect)((0, pricing_1.gamePlayersOf)({ players: 9 })).toBe(4);
+        (0, vitest_1.expect)((0, pricing_1.gamePlayersOf)({ multiplayer: '1-2 players' })).toBe(2);
+        (0, vitest_1.expect)((0, pricing_1.gamePlayersOf)({ multiplayer: '1 players' })).toBe(1);
+        (0, vitest_1.expect)((0, pricing_1.gamePlayersOf)({})).toBe(1);
+        (0, vitest_1.expect)((0, pricing_1.lockedPlayerCount)([{ players: 2 }])).toBe(2);
+        (0, vitest_1.expect)((0, pricing_1.lockedPlayerCount)([])).toBeNull();
     });
 });

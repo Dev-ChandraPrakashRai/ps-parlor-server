@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest';
-import {quotePaise,gameExtraPerHour,resolveExtendMinutes,isValidDurationHours} from '../src/utils/pricing';
+import {quotePaise,gameExtraPerHour,gamePlayersOf,lockedPlayerCount,resolveExtendMinutes,isValidDurationHours} from '../src/utils/pricing';
 import {extraChargeFor,findExtendConflict} from '../src/services/admin-booking.service';
 import {DURATIONS_MIN} from '../src/services/flexible.service';
 
@@ -73,8 +73,8 @@ describe('console+games E2E (in-memory)',()=>{
     station=await GamingStation.create({parlorId:parlor._id,consoleTypeId:ct._id,name:'PS5-01',capacity:4});
     await GamingExperience.create({name:'PS5',slug:'ps5',pricePerHourPerPersonPaise:12000,consoleSlug:'ps5',status:'active'});
     await GamingExperience.create({name:'GTA 6 Special',slug:'gta6',pricePerHourPerPersonPaise:15000,consoleSlug:'ps5',status:'active'});
-    gta=await Game.create({title:'GTA VI',slug:'gta6',consoleSlugs:['ps5'],pricePerHour:30,status:'active',maxPlayers:2});
-    fc=await Game.create({title:'FC 26',consoleSlugs:['ps5'],pricePerHour:0,status:'active'});
+    gta=await Game.create({title:'GTA VI',slug:'gta6',consoleSlugs:['ps5'],pricePerHour:30,status:'active',players:1});
+    fc=await Game.create({title:'FC 26',consoleSlugs:['ps5'],pricePerHour:0,status:'active',players:2});
     user=await User.create({name:'Test',phone:'9000000002',passwordHash:'x'});
     date=new Date(Date.now()+2*86400000).toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'});
   },60000);
@@ -87,6 +87,14 @@ describe('console+games E2E (in-memory)',()=>{
     expect(q.ratePerHour).toBe(150);
     expect(q.total).toBe(225);
     expect(q.gameName).toBe('GTA VI');
+  });
+  it('players game par lock: bheja count ignore, game ke set players hi lage',async()=>{
+    // GTA 6 me 1 player set hai — 4 bhejne par bhi total 150 hi
+    const q1:any=await quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:4,gameIds:[String(gta._id)]});
+    expect(q1.playerCount).toBe(1); expect(q1.total).toBe(150);
+    // FC 26 me 2 players set hain — 1 bhejne par bhi 2 ka total
+    const q2:any=await quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:1,gameIds:[String(fc._id)]});
+    expect(q2.playerCount).toBe(2); expect(q2.total).toBe(240);
   });
   it('quote included game = sirf console rate; gta6 console select reject',async()=>{
     const q:any=await quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:2,gameIds:[String(fc._id)]});
@@ -116,5 +124,17 @@ describe('console+games E2E (in-memory)',()=>{
     const again:any=await extendBooking(String(bk._id),{extraMinutes:30},'user','ext-1');
     expect(again.idempotent).toBe(true);
     expect(again.extraCharge).toBe(0);
+  });
+});
+
+describe('game players lock helper',()=>{
+  it('players field 1-4 clamp, legacy multiplayer parse',()=>{
+    expect(gamePlayersOf({players:3})).toBe(3);
+    expect(gamePlayersOf({players:9})).toBe(4);
+    expect(gamePlayersOf({multiplayer:'1-2 players'})).toBe(2);
+    expect(gamePlayersOf({multiplayer:'1 players'})).toBe(1);
+    expect(gamePlayersOf({})).toBe(1);
+    expect(lockedPlayerCount([{players:2}])).toBe(2);
+    expect(lockedPlayerCount([])).toBeNull();
   });
 });

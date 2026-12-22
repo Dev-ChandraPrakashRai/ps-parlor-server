@@ -25,6 +25,7 @@ const time_1 = require("../utils/time");
 const review_service_1 = require("../services/review.service");
 const adminAuth_1 = require("../middleware/adminAuth");
 const pinterest_cover_service_1 = require("../services/pinterest-cover.service");
+const pricing_1 = require("../utils/pricing");
 // ── AUTH (owner rule, Admin Blueprint §3) ───────────────────────────────────
 // One FIXED Admin ID + Password, embedded in backend code config
 // (src/config/admin.config.ts) — never in the frontend bundle, no signup,
@@ -320,7 +321,7 @@ exports.admin.post('/walkin-bookings', async (req, res, next) => {
         const quote = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceId, experienceSlug, durationHours: (eMin - sMin) / 60, playerCount: players, couponCode: couponCode || undefined, gameIds: gIds || [] });
         let hold;
         try {
-            hold = await (0, availability_service_1.createHold)(String(user._id), stationId, date, sMin, eMin, env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: players, gameIds: gIds || [], quote, couponCode: quote.couponCode || undefined, startMode: startNow ? 'START_NOW' : 'SCHEDULED', skipPastCheck: !!startNow });
+            hold = await (0, availability_service_1.createHold)(String(user._id), stationId, date, sMin, eMin, env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: quote.playerCount, gameIds: gIds || [], quote, couponCode: quote.couponCode || undefined, startMode: startNow ? 'START_NOW' : 'SCHEDULED', skipPastCheck: !!startNow });
         }
         catch (e) {
             if (e?.code === 'SLOT_TAKEN') {
@@ -488,7 +489,7 @@ exports.admin.put('/consoles/:id', async (req, res, next) => {
 });
 // ── games ───────────────────────────────────────────────────────────────────
 exports.admin.get('/games', async (_req, res, next) => { try {
-    ok(res, await models_1.Game.find().sort({ title: 1 }));
+    ok(res, (await models_1.Game.find().sort({ title: 1 }).lean()).map((g) => ({ ...g, players: (0, pricing_1.gamePlayersOf)(g) })));
 }
 catch (e) {
     next(e);
@@ -500,11 +501,13 @@ const gameFields = (b) => {
     const rawStatus = b.status || 'active';
     const status = rawStatus === 'inactive' ? 'hidden' : rawStatus;
     const slugs = (b.consoleSlugs || (Array.isArray(b.platforms) ? b.platforms.map((p) => String(p).toLowerCase()) : undefined));
-    return { title: b.title, description: b.description, genre: b.genre, cover: b.cover || b.image, multiplayer: b.multiplayer, featured: b.featured,
+    const players = b.players != null ? Math.min(4, Math.max(1, Math.floor(+b.players || 1))) : undefined;
+    return { title: b.title, description: b.description, genre: b.genre, cover: b.cover || b.image, players,
+        multiplayer: players != null ? (players === 1 ? '1 player' : players + ' players') : b.multiplayer, featured: b.featured,
         status: ['active', 'coming_soon', 'hidden'].includes(status) ? status : 'active',
         pricePerHour: b.pricePerHour != null ? Math.max(0, Math.round(+b.pricePerHour || 0)) : undefined,
-        minPlayers: b.minPlayers != null ? Math.max(1, +b.minPlayers || 1) : undefined,
-        maxPlayers: b.maxPlayers != null ? Math.min(4, Math.max(1, +b.maxPlayers || 4)) : undefined,
+        minPlayers: players ?? (b.minPlayers != null ? Math.max(1, +b.minPlayers || 1) : undefined),
+        maxPlayers: players ?? (b.maxPlayers != null ? Math.min(4, Math.max(1, +b.maxPlayers || 4)) : undefined),
         consoleSlugs: Array.isArray(slugs) ? slugs.map((s) => s === 'steering-wheel' ? 'wheel' : String(s)).filter((s) => ['ps4', 'ps5', 'wheel'].includes(s)) : undefined };
 };
 // GTA VI game <-> GTA6 showcase card ek hi sachai: game extra badle to

@@ -1,9 +1,10 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.EXPERIENCE_RATES = exports.EXTEND_MINUTES = exports.isValidDurationHours = exports.DURATIONS_HOURS = exports.gameExtraPerHour = void 0;
+exports.EXPERIENCE_RATES = exports.EXTEND_MINUTES = exports.isValidDurationHours = exports.DURATIONS_HOURS = exports.lockedPlayerCount = exports.gameExtraPerHour = void 0;
 exports.applyCoupon = applyCoupon;
 exports.priceFor = priceFor;
 exports.quotePaise = quotePaise;
+exports.gamePlayersOf = gamePlayersOf;
 exports.resolveExtendMinutes = resolveExtendMinutes;
 function applyCoupon(subtotal, c) { if (!c)
     return { discount: 0, total: subtotal, valid: true }; if (subtotal < c.minAmount)
@@ -29,6 +30,21 @@ function quotePaise(ratePerHourPerPersonPaise, hours, playerCount, coupon) {
 // console rate + selected game extra(s). Game extra 0 = included.
 const gameExtraPerHour = (games = []) => games.reduce((s, g) => s + Math.max(0, +g?.pricePerHour || 0), 0);
 exports.gameExtraPerHour = gameExtraPerHour;
+// Game players lock (2026-12-22): admin har game me players set karta hai
+// (dropdown 1-4); booking me slot ke players wahi honge, user badal nahi
+// sakta. Purane game (players field nahi) ke liye multiplayer text ka
+// bada number ("1-2 players" -> 2) set players mana jata hai.
+function gamePlayersOf(g) {
+    const p = Math.floor(+g?.players || 0);
+    if (p >= 1)
+        return Math.min(4, p);
+    const nums = String(g?.multiplayer || '').match(/\d+/g)?.map(Number) || [];
+    if (nums.length)
+        return Math.min(4, Math.max(1, Math.max(...nums)));
+    return 1;
+}
+const lockedPlayerCount = (games = []) => games.length ? gamePlayersOf(games[0]) : null;
+exports.lockedPlayerCount = lockedPlayerCount;
 exports.DURATIONS_HOURS = [0.5, 1, 1.5, 2, 2.5, 3];
 const isValidDurationHours = (h) => exports.DURATIONS_HOURS.includes(+h);
 exports.isValidDurationHours = isValidDurationHours;
