@@ -162,7 +162,7 @@ admin.post('/bookings/:id/mark-paid-and-activate',async(req,res,next)=>
 admin.post('/bookings/:id/activate',async(req,res,next)=>
   bookingOp(res,next,()=>activateBooking(req.params.id)));
 admin.post('/bookings/:id/extend',async(req,res,next)=>
-  bookingOp(res,next,()=>extendBooking(req.params.id,req.body?.extraHours,'admin',String(req.body?.idempotencyKey||''))));
+  bookingOp(res,next,()=>extendBooking(req.params.id,{extraMinutes:req.body?.extraMinutes,extraHours:req.body?.extraHours},'admin',String(req.body?.idempotencyKey||''))));
 admin.post('/bookings/:id/end-early',async(req,res,next)=>
   bookingOp(res,next,()=>endEarly(req.params.id)));
 
@@ -187,12 +187,12 @@ admin.post('/walkin-bookings',async(req,res,next)=>{try{
   if(!user) user=await User.create({name:name||'Walk-in Guest',phone:norm||'9000000000',phoneSet:!!norm,email:email||undefined,passwordHash:await hashPassword(crypto.randomBytes(16).toString('hex')),role:'customer'}).catch(async()=>User.findOne({phone:'9000000000'}));
   const sMin=startMin!=null?+startMin:toMinutes(String(start));
   const durH=+durationHours||1;
-  if(![1,2,3].includes(durH)) return res.status(400).json({error:'INVALID_DURATION',message:'Duration sirf 1, 2 ya 3 ghante'});
+  if(![0.5,1,1.5,2,2.5,3].includes(durH)) return res.status(400).json({error:'INVALID_DURATION',message:'Duration 30 min ke steps me 30 min se 3 ghante tak'});
   const eMin=endMin!=null?+endMin:(end&&!startNow?toMinutes(String(end)):sMin+durH*60);
   let gIds=gameIds;
   if(!gIds&&Array.isArray(games)&&games.length){ const gs:any[]=await Game.find({title:{$in:games}}); gIds=gs.map(g=>String(g._id)); }
   if(!experienceId&&!experienceSlug){ const st:any=await GamingStation.findById(stationId).populate('consoleTypeId'); experienceSlug=st?.consoleTypeId?.slug; }
-  const quote=await quoteBooking(String(user._id),{experienceId,experienceSlug,durationHours:(eMin-sMin)/60,playerCount:players,couponCode:couponCode||undefined});
+  const quote=await quoteBooking(String(user._id),{experienceId,experienceSlug,durationHours:(eMin-sMin)/60,playerCount:players,couponCode:couponCode||undefined,gameIds:gIds||[]});
   let hold:any;
   try{
     hold=await createHold(String(user._id),stationId,date,sMin,eMin,env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gIds||[],quote,couponCode:quote.couponCode||undefined,startMode:startNow?'START_NOW':'SCHEDULED',skipPastCheck:!!startNow});
@@ -269,12 +269,34 @@ admin.put('/consoles/:id',async(req,res,next)=>{try{
 
 // ── games ───────────────────────────────────────────────────────────────────
 admin.get('/games',async(_req,res,next)=>{try{ ok(res,await Game.find().sort({title:1})); }catch(e){next(e)}});
-const gameFields=(b:any)=>({title:b.title,description:b.description,genre:b.genre,cover:b.cover||b.image,multiplayer:b.multiplayer,featured:b.featured,status:b.status||'active',consoleSlugs:b.consoleSlugs||(Array.isArray(b.platforms)?b.platforms.map((p:string)=>String(p).toLowerCase()):undefined)});
+// pricePerHour = console rate ke UPAR extra/hr/person (0 = included).
+// status: active | coming_soon | hidden (purana 'inactive' -> hidden).
+// consoleSlugs: ps4 | ps5 | wheel (Steering Wheel).
+const gameFields=(b:any)=>{
+  const rawStatus=b.status||'active';
+  const status=rawStatus==='inactive'?'hidden':rawStatus;
+  const slugs=(b.consoleSlugs||(Array.isArray(b.platforms)?b.platforms.map((p:string)=>String(p).toLowerCase()):undefined));
+  return {title:b.title,description:b.description,genre:b.genre,cover:b.cover||b.image,multiplayer:b.multiplayer,featured:b.featured,
+    status:['active','coming_soon','hidden'].includes(status)?status:'active',
+    pricePerHour:b.pricePerHour!=null?Math.max(0,Math.round(+b.pricePerHour||0)):undefined,
+    minPlayers:b.minPlayers!=null?Math.max(1,+b.minPlayers||1):undefined,
+    maxPlayers:b.maxPlayers!=null?Math.min(4,Math.max(1,+b.maxPlayers||4)):undefined,
+    consoleSlugs:Array.isArray(slugs)?slugs.map((s:any)=>s==='steering-wheel'?'wheel':String(s)).filter((s:string)=>['ps4','ps5','wheel'].includes(s)):undefined};
+};
+// GTA VI game <-> GTA6 showcase card ek hi sachai: game extra badle to
+// showcase total (PS5 rate + extra) sync, status bhi sync.
+async function syncGta6ShowcaseFromGame(g:any){
+  if(g.slug!=='gta6') return;
+  const [parlor,ps5]:any[]=await Promise.all([Parlor.findOne(),ConsoleType.findOne({slug:'ps5'})]);
+  const total=(ps5?.pricePerHour||120)+Math.max(0,+g.pricePerHour||0);
+  if(parlor){ parlor.gta6Rate=total; await parlor.save(); }
+  await GamingExperience.updateOne({slug:'gta6'},{$set:{pricePerHourPerPersonPaise:total*100,status:g.status,isActive:true}});
+}
 admin.post('/games',async(req,res,next)=>{try{ const g=await Game.create(gameFields(req.body||{})); ok(res,g); }catch(e){next(e)}});
 admin.put('/games/:id',async(req,res,next)=>{try{
   const g:any=await Game.findById(req.params.id); if(!g) return res.status(404).json({error:'NOT_FOUND'});
   const f=gameFields(req.body||{}); for(const k of Object.keys(f)) if((f as any)[k]!==undefined) g[k]=(f as any)[k];
-  await g.save(); ok(res,g);
+  await g.save(); await syncGta6ShowcaseFromGame(g).catch(()=>{}); ok(res,g);
 }catch(e){next(e)}});
 admin.delete('/games/:id',async(req,res,next)=>{try{ const g:any=await Game.findById(req.params.id); if(!g) return res.status(404).json({error:'NOT_FOUND'}); await g.deleteOne(); ok(res,{deleted:true}); }catch(e){next(e)}});
 
@@ -527,15 +549,27 @@ admin.get('/reports',async(req,res,next)=>{try{
   ok(res,{from,to,summary:{gross:sum(collections),cash:sum(collections.filter((p:any)=>/cash/i.test(p.method||''))),upi:sum(collections.filter((p:any)=>/upi/i.test(p.method||''))),refunds:sum(refunds),net:sum(collections)-sum(refunds),totalBookings:bookings.length,cancelled:bookings.filter((b:any)=>b.status==='cancelled').length,walkIns:bookings.filter((b:any)=>b.source==='walkin').length},revenueSeries:Object.entries(byDay).sort().map(([date,amount])=>({date,amount})),hourlyBookings:Object.entries(hourly).sort().map(([hour,count])=>({hour,count})),stationUtilization:stationUtil,gameSelections:Object.entries(gameCount).map(([game,count])=>({game,count})).sort((a:any,b:any)=>b.count-a.count)});
 }catch(e){next(e)}});
 admin.post('/bookings/quote',async(req,res,next)=>{try{
-  const {stationId,durationHours,couponCode,experienceSlug,experienceId}=req.body||{}; const st:any=await GamingStation.findById(stationId).populate('consoleTypeId');
+  const {stationId,durationHours,couponCode,experienceSlug,experienceId,gameIds}=req.body||{}; const st:any=await GamingStation.findById(stationId).populate('consoleTypeId');
   if(!st) return res.status(404).json({error:'STATION_NOT_FOUND'});
   const hours=+durationHours||1; const players=validatePlayerCount(req.body?.playerCount??1);
+  if(![0.5,1,1.5,2,2.5,3].includes(hours)) return res.status(400).json({error:'INVALID_DURATION',message:'Duration 30 min ke steps me 30 min se 3 ghante tak'});
   const slug=experienceSlug||experienceId||st.consoleTypeId?.slug;
   if(experienceSlug||experienceId) await resolveExperience(String(slug)); // coming_soon/hidden -> 422
-  const hourlyRate=slug?await ratePerHourFor(String(slug)):(st.consoleTypeId?.pricePerHour||0);
-  const subtotal=hourlyRate*hours*players; let discount=0;
+  const consoleRate=slug?await ratePerHourFor(String(slug)):(st.consoleTypeId?.pricePerHour||0);
+  // Game extra console rate ke upar (sirf active + is console ke games).
+  let gameRate=0,gameName='';
+  if(Array.isArray(gameIds)&&gameIds.length){
+    const gs:any[]=await Game.find({_id:{$in:gameIds}}).lean();
+    const key=slug==='steering-wheel'?'wheel':slug;
+    const bad=gs.find((g:any)=>g.status!=='active'||!(g.consoleSlugs||[]).includes(key));
+    if(bad) return res.status(422).json({error:'GAME_UNAVAILABLE',message:bad.title+' is console par abhi bookable nahi hai'});
+    gameRate=gs.reduce((s:number,g:any)=>s+Math.max(0,+g.pricePerHour||0),0);
+    gameName=gs.map((g:any)=>g.title).join(', ');
+  }
+  const hourlyRate=consoleRate+gameRate;
+  const subtotal=Math.round(hourlyRate*hours*players); let discount=0;
   if(couponCode){ const c:any=await Coupon.findOne({code:String(couponCode).toUpperCase(),active:true}); if(c){ discount=c.type==='percent'?Math.min(Math.round(subtotal*c.value/100),c.maxDiscount||Infinity):c.value; discount=Math.min(discount,subtotal); } }
-  ok(res,{stationId,experienceSlug:slug,hourlyRate,ratePerHour:hourlyRate,durationHours:hours,playerCount:players,subtotal,discount,total:subtotal-discount,expiresAt:new Date(Date.now()+2*60000)});
+  ok(res,{stationId,experienceSlug:slug,hourlyRate,ratePerHour:hourlyRate,consoleRate,gameRate,gameName,durationHours:hours,playerCount:players,subtotal,discount,total:subtotal-discount,expiresAt:new Date(Date.now()+2*60000)});
 }catch(e){next(e)}});
 
 // ── experiences (NOVYX rates) ───────────────────────────────────────────────
@@ -609,6 +643,17 @@ admin.put('/experiences/:slug',async(req,res,next)=>{try{
       ...(hasRate?{}:{pricePerHourPerPersonPaise:def.defaultRatePerHour*100}),
       ...(status==null?{status:def.status}:{})}},
     {upsert:true,new:true});
+  // GTA6 showcase card se rate/status badle to PS5 ke andar wala GTA VI
+  // game bhi sync: extra = total - PS5 rate (kabhi negative nahi).
+  if(def.slug==='gta6'){
+    const g:any=await Game.findOne({slug:'gta6'});
+    if(g){
+      if(hasRate){ const ps5:any=await ConsoleType.findOne({slug:'ps5'}); g.pricePerHour=Math.max(0,Math.round(rate-(ps5?.pricePerHour||120))); }
+      if(status!=null) g.status=status==='maintenance'?'coming_soon':status;
+      if(!(g.consoleSlugs||[]).includes('ps5')) g.consoleSlugs=[...(g.consoleSlugs||[]),'ps5'];
+      await g.save();
+    }
+  }
   const rows=await listExperiences(true);
   ok(res,rows.find((r:any)=>r.slug===def.slug));
 }catch(e){next(e)}});

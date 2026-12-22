@@ -225,6 +225,11 @@ function bookingSummary(b) {
         // NOVYX Pay checkout summary (spec §5): jo field hai wahi jata hai.
         stationName: st?.name || undefined, consoleName: ct?.name || undefined,
         experienceName: b.experienceNameSnapshot || b.experienceName || undefined,
+        // Console + game breakup (payment summary ke liye, page waisa hi compact).
+        gameName: b.gameNameSnapshot || undefined,
+        consoleRatePerHour: b.consoleRatePaise != null ? b.consoleRatePaise / 100 : undefined,
+        gameRatePerHour: b.gameRatePaise != null ? b.gameRatePaise / 100 : undefined,
+        ratePerHourPerPerson: b.pricePerHourPerPersonPaise != null ? b.pricePerHourPerPersonPaise / 100 : undefined,
         playerCount: b.playerCount || 1, durationHours: b.durationHours,
         durationMinutes: b.durationMinutes,
         subtotalPaise: b.subtotalPaise ?? (b.subtotal != null ? Math.round(b.subtotal * 100) : undefined),

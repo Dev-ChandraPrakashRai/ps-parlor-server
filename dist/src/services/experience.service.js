@@ -85,7 +85,9 @@ async function listExperiences(withStationCounts = false) {
             _id: doc?._id, slug: def.slug, name: doc?.name || def.name,
             ratePerHour, ratePaise: Math.round(ratePerHour * 100),
             ratePerPersonPerHour: ratePerHour, pricePerHourPerPersonPaise: Math.round(ratePerHour * 100),
-            status, bookable: status === 'active', consoleSlug: def.consoleSlug,
+            // GTA6 showcase-only hai: booking PS5 console + GTA VI game se hoti hai.
+            kind: (0, experiences_1.isConsoleSlug)(def.slug) ? 'console' : 'special',
+            status, bookable: status === 'active' && (0, experiences_1.isConsoleSlug)(def.slug), consoleSlug: def.consoleSlug,
             description: doc?.description || def.description,
             minPlayers: doc?.minPlayers || 1, maxPlayers: doc?.maxPlayers || 4,
             compatibleStationIds: doc?.compatibleStationIds || [],
@@ -106,7 +108,7 @@ async function listExperiences(withStationCounts = false) {
         const row = { _id: doc._id, slug: doc.slug, name: doc.name, ratePerHour,
             ratePaise: doc.pricePerHourPerPersonPaise || 0, ratePerPersonPerHour: ratePerHour,
             pricePerHourPerPersonPaise: doc.pricePerHourPerPersonPaise || 0, status,
-            bookable: status === 'active', consoleSlug: doc.consoleSlug || 'any', custom: true,
+            bookable: false, kind: 'custom', consoleSlug: doc.consoleSlug || 'any', custom: true,
             description: doc.description || '', minPlayers: doc.minPlayers || 1, maxPlayers: doc.maxPlayers || 4,
             compatibleStationIds: doc.compatibleStationIds || [], compatibleGameIds: doc.compatibleGameIds || [],
             sortOrder: doc.sortOrder ?? 99 };

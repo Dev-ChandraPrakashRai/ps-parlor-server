@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.MAX_PLAYERS = exports.defFor = exports.publicSlugFor = exports.dbSlugFor = exports.isValidExperienceStatus = exports.EXPERIENCE_STATUSES = exports.EXPERIENCE_DEFS = void 0;
+exports.MAX_PLAYERS = exports.defFor = exports.publicSlugFor = exports.dbSlugFor = exports.isValidExperienceStatus = exports.EXPERIENCE_STATUSES = exports.gameConsoleKey = exports.isConsoleSlug = exports.CONSOLE_SLUGS = exports.EXPERIENCE_DEFS = void 0;
 exports.resolveExperienceStatus = resolveExperienceStatus;
 exports.validatePlayerCount = validatePlayerCount;
 // NOVYX experiences — business source of truth (Master Prompt §01/§07).
@@ -16,9 +16,19 @@ exports.validatePlayerCount = validatePlayerCount;
 exports.EXPERIENCE_DEFS = [
     { slug: 'ps5', dbSlug: 'ps5', name: 'PS5', consoleSlug: 'ps5', defaultRatePerHour: 120, status: 'active', description: '4K • 120 FPS • latest games', sortOrder: 1 },
     { slug: 'ps4', dbSlug: 'ps4', name: 'PS4', consoleSlug: 'ps4', defaultRatePerHour: 70, status: 'active', description: 'Full HD gaming, classic library', sortOrder: 2 },
-    { slug: 'gta6', dbSlug: 'gta6', name: 'GTA 6 Special', consoleSlug: 'ps5', defaultRatePerHour: 200, status: 'coming_soon', description: 'GTA VI special session — coming soon', sortOrder: 3 },
+    { slug: 'gta6', dbSlug: 'gta6', name: 'GTA 6 Special', consoleSlug: 'ps5', defaultRatePerHour: 150, status: 'coming_soon', description: 'GTA VI — PS5 ka special game', sortOrder: 3 },
     { slug: 'wheel', dbSlug: 'steering-wheel', name: 'Steering Wheel Racing', consoleSlug: 'ps5', defaultRatePerHour: 150, status: 'active', description: 'Racing rig with steering wheel (Station 1)', sortOrder: 4 },
 ];
+// Booking console select me sirf ye teen dikhte hain (2026-12-22).
+// GTA6 console card nahi hai — wo PS5 ke andar ek game hai (extra price
+// ke saath); uska card sirf splash/login showcase ke liye rehta hai.
+exports.CONSOLE_SLUGS = ['ps4', 'ps5', 'wheel'];
+const isConsoleSlug = (slug) => exports.CONSOLE_SLUGS.includes((slug === 'steering-wheel' ? 'wheel' : slug));
+exports.isConsoleSlug = isConsoleSlug;
+// Game consoleSlugs me 'wheel' use hota hai; experience slug 'wheel' /
+// db slug 'steering-wheel' dono usi par map hote hain.
+const gameConsoleKey = (expSlug) => expSlug === 'steering-wheel' ? 'wheel' : expSlug;
+exports.gameConsoleKey = gameConsoleKey;
 // Owner-controlled visibility (admin Experiences page): active = bookable,
 // coming_soon/maintenance = shown with badge, not bookable, hidden = removed from user
 // app entirely. DB doc status is authoritative; def.status is only the

@@ -7,7 +7,7 @@
 import {overlaps,toHHMM} from '../utils/time';
 
 export const OPEN_MIN=10*60, CLOSE_MIN=23*60;
-export const DURATIONS_MIN=[60,120,180];
+export const DURATIONS_MIN=[30,60,90,120,150,180]; // 30-min increments
 
 export function istParts(now=new Date()){
   const p=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).formatToParts(now);
@@ -65,7 +65,7 @@ export function fitsAt(busy:Busy[],startMin:number,durationMin:number,bufferMin=
 }
 export function validateInterval(date:string,startMin:number,durationMin:number,now=new Date(),openMin=OPEN_MIN,closeMin=CLOSE_MIN){
   const err=(status:number,code:string,message:string)=>Object.assign(new Error(message),{status,code});
-  if(!DURATIONS_MIN.includes(durationMin)) throw err(400,'INVALID_DURATION','Duration sirf 1, 2 ya 3 ghante ho sakta hai');
+  if(!DURATIONS_MIN.includes(durationMin)) throw err(400,'INVALID_DURATION','Duration 30 min ke steps me 30 min se 3 ghante tak ho sakta hai');
   if(!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw err(400,'INVALID_DATE','Date galat hai');
   const today=istToday(now);
   if(date<today) throw err(422,'PAST_DATE','Purani date par booking nahi ho sakti');

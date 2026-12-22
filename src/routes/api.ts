@@ -48,11 +48,11 @@ api.get('/parlors/nearby',async(req,res,next)=>{try{ const all:any[]=await Parlo
 const hav=(a:number,b:number,c:number,d:number)=>{const R=6371,x=(c-a)*Math.PI/180,y=(d-b)*Math.PI/180; const h=Math.sin(x/2)**2+Math.cos(a*Math.PI/180)*Math.cos(c*Math.PI/180)*Math.sin(y/2)**2; return 2*R*Math.asin(Math.sqrt(h));};
 api.get('/parlors/:id',async(req,res,next)=>{try{ ok(res,await Parlor.findById(req.params.id)); }catch(e){next(e)}});
 api.get('/parlors/:id/stations',async(req,res,next)=>{try{ ok(res,await GamingStation.find({parlorId:req.params.id,status:'active'}).populate('consoleTypeId')); }catch(e){next(e)}});
-api.get('/parlors/:id/games',async(_req,res,next)=>{try{ ok(res,await Game.find({status:'active'})); }catch(e){next(e)}});
+api.get('/parlors/:id/games',async(_req,res,next)=>{try{ ok(res,await Game.find({status:{$in:['active','coming_soon']}}).lean()); }catch(e){next(e)}});
 api.get('/consoles',async(_req,res,next)=>{try{ ok(res,await ConsoleType.find({status:'active'})); }catch(e){next(e)}});
 api.get('/experiences',async(_req,res,next)=>{try{ pub(res,10); ok(res,await listExperiences()); }catch(e){next(e)}});
 api.post('/bookings/quote',requireAuth,async(req:Authed,res,next)=>{try{ ok(res,await quoteBooking(req.user!.id,req.body||{})); }catch(e){next(e)}});
-api.get('/games',async(req,res,next)=>{try{ const q:any={status:'active'}; if(req.query.q) q.title=new RegExp(String(req.query.q),'i'); if(req.query.genre) q.genre=req.query.genre; if(req.query.console) q.consoleSlugs=req.query.console; pub(res,120); ok(res,await Game.find(q).lean()); }catch(e){next(e)}});
+api.get('/games',async(req,res,next)=>{try{ const q:any={status:{$in:['active','coming_soon']}}; if(req.query.q) q.title=new RegExp(String(req.query.q),'i'); if(req.query.genre) q.genre=req.query.genre; if(req.query.console) q.consoleSlugs=req.query.console; pub(res,120); ok(res,await Game.find(q).lean()); }catch(e){next(e)}});
 api.get('/games/:id',async(req,res,next)=>{try{ ok(res,await Game.findById(req.params.id)); }catch(e){next(e)}});
 api.get('/offers',async(_req,res,next)=>{try{ pub(res,60); ok(res,await Coupon.find({active:true,endsAt:{$gte:new Date()}}).lean()); }catch(e){next(e)}});
 api.get('/availability',requireAuth,async(req,res,next)=>{try{ const {parlorId,stationId,date}=req.query as any; ok(res,await slotsFor(parlorId,stationId,date)); }catch(e){next(e)}});
@@ -74,7 +74,7 @@ api.get('/availability/day',requireAuth,async(req,res,next)=>{try{ const {starts
  const ranges=String(starts||'').split(',').filter(Boolean).map((start:string)=>({start,startMin:toMinutes(start),endMin:toMinutes(start)+durMin}));
  ok(res,await stationsAvailability({...await availabilityQuery(req.query),ranges}));}catch(e){next(e)}});
 api.get('/availability/flexible',requireAuth,async(req,res,next)=>{try{
- const q:any=req.query; const durMin=[60,120,180].includes(+q.durationMinutes)?+q.durationMinutes:Math.round((+q.duration||1)*60);
+ const q:any=req.query; const durMin=[30,60,90,120,150,180].includes(+q.durationMinutes)?+q.durationMinutes:Math.round((+q.duration||1)*60);
  ok(res,await flexibleAvailability({...await availabilityQuery(q),durationMin:durMin,stationId:q.stationId||undefined}));
 }catch(e){next(e)}});
 api.post('/availability/hold',requireAuth,async(req:Authed,res,next)=>{try{ const {stationId,date,start,end,experienceId,gameIds,couponCode}=req.body||{};
@@ -83,11 +83,11 @@ api.post('/availability/hold',requireAuth,async(req:Authed,res,next)=>{try{ cons
  if(!/^\d{2}:\d{2}$/.test(String(start))||!/^\d{2}:\d{2}$/.test(String(end)))
    return res.status(400).json({error:'INVALID_TIME',message:'Start time poore minute me chuno (jaise 17:37)'});
  const hours=(toMinutes(end)-toMinutes(start))/60;
- if(![1,2,3].includes(hours)) return res.status(400).json({error:'INVALID_DURATION',message:'Duration sirf 1, 2 ya 3 ghante ho sakta hai'});
+ if(![0.5,1,1.5,2,2.5,3].includes(hours)) return res.status(400).json({error:'INVALID_DURATION',message:'Duration 30 min ke steps me 30 min se 3 ghante tak ho sakta hai'});
  // No experience chosen -> derive from the station's console (ps5/ps4) so
  // pricing is always per-person: rate x hours x playerCount - coupon.
  if(!experienceId&&!experienceSlug){ const st:any=await GamingStation.findById(stationId).populate('consoleTypeId'); experienceSlug=st?.consoleTypeId?.slug; }
- const quote=await quoteBooking(req.user!.id,{experienceId,experienceSlug,durationHours:hours,playerCount:players,couponCode});
+ const quote=await quoteBooking(req.user!.id,{experienceId,experienceSlug,durationHours:hours,playerCount:players,couponCode,gameIds:gameIds||[]});
  const hold:any=await createHold(req.user!.id,stationId,date,toMinutes(start),toMinutes(end),env.holdMinutes,{experienceId,experienceSlug,playerCount:players,gameIds:gameIds||[],quote,couponCode:quote?.couponCode||undefined});
  (req as any).app.get('io')?.emit('hold:created',{stationId,date}); ok(res,{...hold.toObject(),quote});}catch(e){next(e)}});
 api.delete('/availability/hold/:id',requireAuth,async(req:Authed,res,next)=>{try{ await BookingHold.updateOne({_id:req.params.id,userId:req.user!.id},{$set:{status:'released'}}); ok(res,{released:true});}catch(e){next(e)}});
@@ -99,7 +99,7 @@ api.get('/bookings/verify/:token',async(req,res,next)=>{try{ const b:any=await B
 api.post('/bookings/:id/extend',requireAuth,async(req:Authed,res,next)=>{try{
   const own:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id}).select('_id');
   if(!own) return res.status(404).json({error:'NOT_FOUND',message:'Booking nahi mili'});
-  const r:any=await extendBooking(req.params.id,req.body?.extraHours,'user',String(req.body?.idempotencyKey||''));
+  const r:any=await extendBooking(req.params.id,{extraMinutes:req.body?.extraMinutes,extraHours:req.body?.extraHours},'user',String(req.body?.idempotencyKey||''));
   notifyAdminPush({title:'Booking extend hui',body:`${r.booking.code} · naya end ${r.booking.end} · extra ₹${r.extraCharge} · due ₹${r.amountDue}`,url:'/admin/',tag:`extend-${r.booking._id}`});
   ok(res,{...r,booking:r.booking});
 }catch(e:any){ if(e?.status&&e?.code) return res.status(e.status).json({error:e.code,message:e.message}); next(e); }});

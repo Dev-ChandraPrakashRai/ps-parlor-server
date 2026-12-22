@@ -203,7 +203,7 @@ catch (e) {
     next(e);
 } });
 exports.api.get('/parlors/:id/games', async (_req, res, next) => { try {
-    ok(res, await models_1.Game.find({ status: 'active' }));
+    ok(res, await models_1.Game.find({ status: { $in: ['active', 'coming_soon'] } }).lean());
 }
 catch (e) {
     next(e);
@@ -228,7 +228,7 @@ catch (e) {
     next(e);
 } });
 exports.api.get('/games', async (req, res, next) => { try {
-    const q = { status: 'active' };
+    const q = { status: { $in: ['active', 'coming_soon'] } };
     if (req.query.q)
         q.title = new RegExp(String(req.query.q), 'i');
     if (req.query.genre)
@@ -300,7 +300,7 @@ exports.api.get('/availability/day', auth_1.requireAuth, async (req, res, next) 
 exports.api.get('/availability/flexible', auth_1.requireAuth, async (req, res, next) => {
     try {
         const q = req.query;
-        const durMin = [60, 120, 180].includes(+q.durationMinutes) ? +q.durationMinutes : Math.round((+q.duration || 1) * 60);
+        const durMin = [30, 60, 90, 120, 150, 180].includes(+q.durationMinutes) ? +q.durationMinutes : Math.round((+q.duration || 1) * 60);
         ok(res, await (0, availability_service_1.flexibleAvailability)({ ...await availabilityQuery(q), durationMin: durMin, stationId: q.stationId || undefined }));
     }
     catch (e) {
@@ -315,15 +315,15 @@ exports.api.post('/availability/hold', auth_1.requireAuth, async (req, res, next
         if (!/^\d{2}:\d{2}$/.test(String(start)) || !/^\d{2}:\d{2}$/.test(String(end)))
             return res.status(400).json({ error: 'INVALID_TIME', message: 'Start time poore minute me chuno (jaise 17:37)' });
         const hours = ((0, time_1.toMinutes)(end) - (0, time_1.toMinutes)(start)) / 60;
-        if (![1, 2, 3].includes(hours))
-            return res.status(400).json({ error: 'INVALID_DURATION', message: 'Duration sirf 1, 2 ya 3 ghante ho sakta hai' });
+        if (![0.5, 1, 1.5, 2, 2.5, 3].includes(hours))
+            return res.status(400).json({ error: 'INVALID_DURATION', message: 'Duration 30 min ke steps me 30 min se 3 ghante tak ho sakta hai' });
         // No experience chosen -> derive from the station's console (ps5/ps4) so
         // pricing is always per-person: rate x hours x playerCount - coupon.
         if (!experienceId && !experienceSlug) {
             const st = await models_1.GamingStation.findById(stationId).populate('consoleTypeId');
             experienceSlug = st?.consoleTypeId?.slug;
         }
-        const quote = await (0, booking_service_1.quoteBooking)(req.user.id, { experienceId, experienceSlug, durationHours: hours, playerCount: players, couponCode });
+        const quote = await (0, booking_service_1.quoteBooking)(req.user.id, { experienceId, experienceSlug, durationHours: hours, playerCount: players, couponCode, gameIds: gameIds || [] });
         const hold = await (0, availability_service_1.createHold)(req.user.id, stationId, date, (0, time_1.toMinutes)(start), (0, time_1.toMinutes)(end), env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: players, gameIds: gameIds || [], quote, couponCode: quote?.couponCode || undefined });
         req.app.get('io')?.emit('hold:created', { stationId, date });
         ok(res, { ...hold.toObject(), quote });
@@ -393,7 +393,7 @@ exports.api.post('/bookings/:id/extend', auth_1.requireAuth, async (req, res, ne
         const own = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id }).select('_id');
         if (!own)
             return res.status(404).json({ error: 'NOT_FOUND', message: 'Booking nahi mili' });
-        const r = await (0, admin_booking_service_1.extendBooking)(req.params.id, req.body?.extraHours, 'user', String(req.body?.idempotencyKey || ''));
+        const r = await (0, admin_booking_service_1.extendBooking)(req.params.id, { extraMinutes: req.body?.extraMinutes, extraHours: req.body?.extraHours }, 'user', String(req.body?.idempotencyKey || ''));
         (0, push_service_1.notifyAdminPush)({ title: 'Booking extend hui', body: `${r.booking.code} · naya end ${r.booking.end} · extra ₹${r.extraCharge} · due ₹${r.amountDue}`, url: '/admin/', tag: `extend-${r.booking._id}` });
         ok(res, { ...r, booking: r.booking });
     }

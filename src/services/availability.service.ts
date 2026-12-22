@@ -1,4 +1,4 @@
-import {Booking,BookingHold,GamingStation,Parlor,GamingExperience,Game} from '../models'; import {generateSlots,overlaps,isPastSlot,holdExpired} from '../utils/time'; import {dbSlugFor,publicSlugFor,validatePlayerCount,defFor,resolveExperienceStatus} from '../config/experiences'; import {stationSupportsExperience} from './experience.service';
+import {Booking,BookingHold,GamingStation,Parlor,GamingExperience,Game} from '../models'; import {generateSlots,overlaps,isPastSlot,holdExpired} from '../utils/time'; import {dbSlugFor,publicSlugFor,validatePlayerCount,defFor,resolveExperienceStatus,gameConsoleKey} from '../config/experiences'; import {stationSupportsExperience} from './experience.service';
 import {istParts,istToUtc,suggestedStarts,validateInterval,fmtMin,OPEN_MIN,CLOSE_MIN} from './flexible.service';
 import {toMinutes} from '../utils/time';
 // In-memory lock serialises hold creation per station+date in a single process; with Mongo replica-set the same check runs inside a transaction (see createHold). Both together prevent double-booking.
@@ -80,6 +80,8 @@ export async function resolveExperience(ref?:string){
  if(!exp&&!def) throw Object.assign(new Error('Experience not found'),{status:404,code:'EXPERIENCE_NOT_FOUND'});
  // Owner status control: only 'active' is bookable. coming_soon and hidden
  // (incl. legacy inactive/isActive=false) reject hold/quote/booking alike.
+ // GTA6 ab console nahi hai — PS5 select karke GTA VI game choose hota hai.
+ if(def?.slug==='gta6'||exp?.slug==='gta6') throw Object.assign(new Error('GTA 6 PS5 ka game hai — pehle PS5 select karo, phir games me GTA VI choose karo'),{status:422,code:'EXPERIENCE_UNAVAILABLE'});
  const status=resolveExperienceStatus(exp,def||{status:'active'});
  if(status!=='active') throw Object.assign(new Error((exp?.name||def?.name)+' '+(status==='hidden'?'abhi available nahi hai':status==='maintenance'?'maintenance me hai — booking kuch der band hai':'is coming soon — booking abhi start nahi hui')),{status:422,code:'EXPERIENCE_UNAVAILABLE'});
  if(!exp) throw Object.assign(new Error('Experience not found'),{status:404,code:'EXPERIENCE_NOT_FOUND'});
@@ -95,13 +97,16 @@ export async function validateExperienceForStation(exp:any,stationId:string,play
    if(!stationSupportsExperience(exp.slug,st,exp)) throw Object.assign(new Error('Ye station is experience ke liye compatible nahi hai'),{status:422,code:'STATION_INCOMPATIBLE'});
    const maxP=Math.min(exp.maxPlayers||4,st.capacity||4);
    if(playerCount<(exp.minPlayers||1)||playerCount>maxP) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${maxP} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
-   if(gameIds.length&&(exp.compatibleGameIds||[]).length){
-     const okIds=new Set((exp.compatibleGameIds||[]).map(String));
-     const bad=gameIds.filter(id=>!okIds.has(String(id)));
-     if(bad.length) throw Object.assign(new Error('Selected game is experience ke saath compatible nahi hai'),{status:400,code:'GAME_INCOMPATIBLE'});
-   }
    if(gameIds.length){
+     // Game ka console assignment (consoleSlugs) authoritative hai —
+     // admin Games page se badalta hai, compatibleGameIds purana snapshot hai.
      const gs:any[]=await Game.find({_id:{$in:gameIds}});
+     if(gs.length!==new Set(gameIds.map(String)).size) throw Object.assign(new Error('Selected game nahi mila'),{status:400,code:'GAME_NOT_FOUND'});
+     const key=gameConsoleKey(exp.slug);
+     const wrong=gs.find(g=>!(g.consoleSlugs||[]).includes(key));
+     if(wrong) throw Object.assign(new Error(wrong.title+' is console par available nahi hai'),{status:400,code:'GAME_INCOMPATIBLE'});
+     const notActive=gs.find(g=>g.status!=='active');
+     if(notActive) throw Object.assign(new Error(notActive.title+(notActive.status==='coming_soon'?' abhi coming soon hai — booking jald start hogi':' abhi available nahi hai')),{status:422,code:'GAME_UNAVAILABLE'});
      const tooMany=gs.find(g=>(g.maxPlayers||4)<playerCount);
      if(tooMany) throw Object.assign(new Error(tooMany.title+' me maximum '+(tooMany.maxPlayers||4)+' players supported hain'),{status:400,code:'GAME_PLAYER_LIMIT'});
    }
@@ -124,7 +129,11 @@ export async function createHold(userId:string,stationId:string,date:string,sMin
    const hold=await BookingHold.create({userId,stationId,parlorId:st.parlorId,date,startMin:sMin,endMin:eMin,expiresAt:holdExpiry,
      scheduledStartAt:istToUtc(date,sMin),scheduledEndAt:istToUtc(date,eMin),durationMinutes:eMin-sMin,startMode:(opts.startMode==='START_NOW'?'START_NOW':'SCHEDULED') as any,
      experienceId:exp?._id,experienceSlug:exp?publicSlugFor(exp.slug):undefined,experienceName:exp?.name,experienceNameSnapshot:exp?.name,playerCount,gameIds:opts.gameIds||[],
-     pricePerHourPerPersonPaise:exp?.pricePerHourPerPersonPaise,durationHours:(eMin-sMin)/60,
+     // Rate snapshot quote se: console + game extra mila hua total rate,
+     // taaki extend bhi usi rate par proportional charge kare.
+     pricePerHourPerPersonPaise:q.pricePerHourPerPersonPaise??exp?.pricePerHourPerPersonPaise,
+     consoleRatePaise:q.consoleRatePaise,gameRatePaise:q.gameRatePaise,gameNameSnapshot:q.gameName,
+     durationHours:(eMin-sMin)/60,
      subtotalPaise:q.subtotalPaise,discountPaise:q.discountPaise||0,totalPaise:q.totalPaise,couponCode:opts.couponCode});
    await GamingStation.updateOne({_id:stationId},{$inc:{schedulingVersion:1}});
    return hold;

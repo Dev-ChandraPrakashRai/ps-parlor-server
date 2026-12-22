@@ -1,18 +1,35 @@
-import crypto from 'crypto'; import {Booking,BookingHold,ConsoleType,Coupon,GamingStation,Parlor} from '../models'; import {applyCoupon,priceFor,quotePaise} from '../utils/pricing'; import {resolveExperience,validateExperienceForStation} from './availability.service'; import {ratePaiseFor} from './experience.service'; import {publicSlugFor,validatePlayerCount} from '../config/experiences'; import {bookingCode,qrToken} from '../utils/tokens'; import {isFree} from './availability.service'; import {toMinutes} from '../utils/time'; import {isValidWalkinCode} from './walkin.service'; import {istToUtc,validateInterval} from './flexible.service';
+import crypto from 'crypto'; import {Booking,BookingHold,ConsoleType,Coupon,GamingStation,Parlor,Game} from '../models'; import {applyCoupon,priceFor,quotePaise,gameExtraPerHour,isValidDurationHours} from '../utils/pricing'; import {resolveExperience,validateExperienceForStation} from './availability.service'; import {ratePaiseFor} from './experience.service'; import {publicSlugFor,validatePlayerCount,gameConsoleKey} from '../config/experiences'; import {bookingCode,qrToken} from '../utils/tokens'; import {isFree} from './availability.service'; import {toMinutes} from '../utils/time'; import {isValidWalkinCode} from './walkin.service'; import {istToUtc,validateInterval} from './flexible.service';
 export async function validateCoupon(code:string,userId:string,subtotal:number){ const c:any=await Coupon.findOne({code:code.toUpperCase(),active:true}); if(!c) return {valid:false,reason:'Invalid coupon'}; const now=new Date(); if(c.startsAt&&now<c.startsAt) return {valid:false,reason:'Coupon not started'}; if(c.endsAt&&now>c.endsAt) return {valid:false,reason:'Coupon expired'}; if(c.totalLimit&&c.usedCount>=c.totalLimit) return {valid:false,reason:'Coupon usage limit reached'}; const used=c.usedBy.filter((u:any)=>String(u)===userId).length; if(used>=(c.perUserLimit||1)) return {valid:false,reason:'You have already used this coupon'}; const r=applyCoupon(subtotal,c); return {...r,coupon:c}; }
-export async function quoteBooking(userId:string,opts:{experienceId?:string;experienceSlug?:string;durationHours:number;playerCount:number;couponCode?:string}){
+export async function quoteBooking(userId:string,opts:{experienceId?:string;experienceSlug?:string;durationHours:number;playerCount:number;couponCode?:string;gameId?:string;gameIds?:string[]}){
  const exp=await resolveExperience(opts.experienceSlug||opts.experienceId);
  if(!exp) throw Object.assign(new Error('Experience required'),{status:400,code:'EXPERIENCE_REQUIRED'});
  const hours=+opts.durationHours||0; const players=validatePlayerCount(opts.playerCount??1);
- if(![1,2,3].includes(hours)) throw Object.assign(new Error('Duration 1, 2 ya 3 hours hona chahiye'),{status:400,code:'DURATION_INVALID'});
+ if(!isValidDurationHours(hours)) throw Object.assign(new Error('Duration 30 min ke steps me 30 min se 3 ghante tak ho sakta hai'),{status:400,code:'DURATION_INVALID'});
  if(players<(exp.minPlayers||1)||players>(exp.maxPlayers||4)) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${exp.maxPlayers||4} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
- // Live rate: PS5/PS4 from console price, wheel/GTA6 from parlor rates.
- const ratePaise=await ratePaiseFor(exp.slug);
+ // Live console rate: PS5/PS4 from console price, wheel from parlor rate.
+ // Game extra (admin Games page) uske upar judta hai — server hi price
+ // decide karta hai, browser ka bheja amount kabhi trust nahi hota.
+ const consoleRatePaise=await ratePaiseFor(exp.slug);
+ const gameIds=[...(opts.gameIds||[]),...(opts.gameId?[opts.gameId]:[])].filter(Boolean);
+ let games:any[]=[];
+ if(gameIds.length){
+   games=await Game.find({_id:{$in:gameIds}}).lean();
+   if(games.length!==new Set(gameIds.map(String)).size) throw Object.assign(new Error('Selected game nahi mila'),{status:400,code:'GAME_NOT_FOUND'});
+   const key=gameConsoleKey(exp.slug);
+   const wrong=games.find((g:any)=>!(g.consoleSlugs||[]).includes(key));
+   if(wrong) throw Object.assign(new Error(wrong.title+' is console par available nahi hai'),{status:400,code:'GAME_INCOMPATIBLE'});
+   const notActive=games.find((g:any)=>g.status!=='active');
+   if(notActive) throw Object.assign(new Error(notActive.title+(notActive.status==='coming_soon'?' abhi coming soon hai — booking jald start hogi':' abhi available nahi hai')),{status:422,code:'GAME_UNAVAILABLE'});
+   const tooMany=games.find((g:any)=>(g.maxPlayers||4)<players);
+   if(tooMany) throw Object.assign(new Error(tooMany.title+' me maximum '+(tooMany.maxPlayers||4)+' players supported hain'),{status:400,code:'GAME_PLAYER_LIMIT'});
+ }
+ const gameRatePaise=Math.round(gameExtraPerHour(games)*100);
+ const ratePaise=consoleRatePaise+gameRatePaise;
  let coupon:any=null;
  if(opts.couponCode){ const subtotalRupees=ratePaise*hours*players/100; const v:any=await validateCoupon(opts.couponCode,userId,subtotalRupees); if(!v.valid) throw Object.assign(new Error(v.reason),{status:400,code:'COUPON_INVALID'}); coupon=v.coupon; }
  const q=quotePaise(ratePaise,hours,players,coupon);
  if(!q.valid) throw Object.assign(new Error(q.reason),{status:400,code:'COUPON_INVALID'});
- return {experienceId:String(exp._id),experienceSlug:publicSlugFor(exp.slug),experienceName:exp.name,pricePerHourPerPersonPaise:ratePaise,ratePerHour:ratePaise/100,ratePerPersonPerHour:ratePaise/100,durationHours:hours,playerCount:players,subtotalPaise:q.subtotalPaise,discountPaise:q.discountPaise,totalPaise:q.totalPaise,subtotal:q.subtotalPaise/100,discount:q.discountPaise/100,total:q.totalPaise/100,couponCode:coupon?.code||null};
+ return {experienceId:String(exp._id),experienceSlug:publicSlugFor(exp.slug),experienceName:exp.name,consoleRatePaise,consoleRatePerHour:consoleRatePaise/100,gameRatePaise,gameRatePerHour:gameRatePaise/100,gameId:games[0]?String(games[0]._id):null,gameIds:games.map((g:any)=>String(g._id)),gameName:games.map((g:any)=>g.title).join(', ')||null,pricePerHourPerPersonPaise:ratePaise,ratePerHour:ratePaise/100,ratePerPersonPerHour:ratePaise/100,durationHours:hours,playerCount:players,subtotalPaise:q.subtotalPaise,discountPaise:q.discountPaise,totalPaise:q.totalPaise,subtotal:q.subtotalPaise/100,discount:q.discountPaise/100,total:q.totalPaise/100,couponCode:coupon?.code||null};
 }
 export async function createBookingFromHold(userId:string,holdId:string,opts:{gameIds?:string[];couponCode?:string;payAtParlor?:boolean;paymentMethod?:string;source?:string;idempotencyKey?:string;playerCount?:number;experienceSlug?:string;experienceId?:string;walkinCode?:string;adminWalkin?:boolean}){
  if(opts.idempotencyKey){ const existing:any=await Booking.findOne({idempotencyKey:opts.idempotencyKey,userId}); if(existing) return existing; }
@@ -29,12 +46,16 @@ export async function createBookingFromHold(userId:string,holdId:string,opts:{ga
  // station compatibility) instead of silently keeping the hold snapshot.
  const wantPlayers=opts.playerCount!=null?validatePlayerCount(opts.playerCount):(hold.playerCount||1);
  const wantSlug=opts.experienceSlug||opts.experienceId||hold.experienceSlug;
- if(wantSlug&&(wantPlayers!==(hold.playerCount||1)||publicSlugFor(String(wantSlug))!==publicSlugFor(String(hold.experienceSlug||''))||hold.totalPaise==null||(opts.couponCode&&opts.couponCode.toUpperCase()!==(hold.couponCode||'').toUpperCase()))){
+ const wantGameIds=(opts.gameIds||hold.gameIds||[]).map(String);
+ const holdGameIds=(hold.gameIds||[]).map(String);
+ const gamesChanged=wantGameIds.length!==holdGameIds.length||wantGameIds.some((id:string)=>!holdGameIds.includes(id));
+ if(wantSlug&&(wantPlayers!==(hold.playerCount||1)||gamesChanged||publicSlugFor(String(wantSlug))!==publicSlugFor(String(hold.experienceSlug||''))||hold.totalPaise==null||(opts.couponCode&&opts.couponCode.toUpperCase()!==(hold.couponCode||'').toUpperCase()))){
    const exp=await resolveExperience(String(wantSlug));
-   await validateExperienceForStation(exp,String(hold.stationId),wantPlayers,opts.gameIds||hold.gameIds||[]);
-   const q=await quoteBooking(userId,{experienceSlug:exp.slug,durationHours:hours,playerCount:wantPlayers,couponCode:opts.couponCode||hold.couponCode});
+   await validateExperienceForStation(exp,String(hold.stationId),wantPlayers,wantGameIds);
+   const q=await quoteBooking(userId,{experienceSlug:exp.slug,durationHours:hours,playerCount:wantPlayers,couponCode:opts.couponCode||hold.couponCode,gameIds:wantGameIds});
    hold.experienceId=exp._id; hold.experienceSlug=q.experienceSlug; hold.experienceName=q.experienceName; hold.experienceNameSnapshot=q.experienceName;
    hold.playerCount=wantPlayers; hold.pricePerHourPerPersonPaise=q.pricePerHourPerPersonPaise;
+   hold.consoleRatePaise=q.consoleRatePaise; hold.gameRatePaise=q.gameRatePaise; hold.gameNameSnapshot=q.gameName||undefined; hold.gameIds=wantGameIds;
    hold.subtotalPaise=q.subtotalPaise; hold.discountPaise=q.discountPaise; hold.totalPaise=q.totalPaise; hold.couponCode=q.couponCode||undefined;
    await hold.save();
  }
@@ -54,7 +75,7 @@ export async function createBookingFromHold(userId:string,holdId:string,opts:{ga
    throw Object.assign(new Error('Pay at Counter sirf parlor me Walk-in QR scan karne par milta hai. Online booking ke liye UPI se pay karo.'),{status:403,code:'COUNTER_WALKIN_ONLY'});
  const payAt=counterRequested&&parlor.payAtParlor;
  const isUpi=opts.paymentMethod==='upi';
- const bk=await Booking.create({code:bookingCode(),userId,parlorId:hold.parlorId,stationId:hold.stationId,consoleTypeId:ct._id,date:hold.date,start:fmt(hold.startMin),end:fmt(hold.endMin),startMin:hold.startMin,endMin:hold.endMin,durationHours:hours,gameIds:opts.gameIds||[],source:(opts.source||'app') as any,paymentMethod:opts.paymentMethod||(payAt?'counter':undefined),experienceId:hold.experienceId,experienceSlug:hold.experienceSlug?publicSlugFor(hold.experienceSlug):undefined,experienceName:hold.experienceName||hold.experienceNameSnapshot,experienceNameSnapshot:hold.experienceNameSnapshot,playerCount:hold.playerCount||1,pricePerHourPerPersonPaise:hold.pricePerHourPerPersonPaise,subtotalPaise:hasQuote?hold.subtotalPaise:Math.round(priced.subtotal*100),discountPaise:Math.round(discount*100),totalPaise:hasQuote?hold.totalPaise:Math.round((priced.subtotal-discount)*100),idempotencyKey:opts.idempotencyKey||undefined,subtotal:priced.subtotal,tax:0,discount,total:priced.subtotal-discount,couponCode:coupon?.code,paymentStatus:isUpi?'upi_pending':(payAt?'pay_at_parlor':'pending'),status:payAt?'confirmed':'pending',qrToken:qrToken(),scheduledStartAt:hold.scheduledStartAt||istToUtc(hold.date,hold.startMin),scheduledEndAt:hold.scheduledEndAt||istToUtc(hold.date,hold.endMin),durationMinutes:hold.endMin-hold.startMin,startMode:hold.startMode||'SCHEDULED'});
+ const bk=await Booking.create({code:bookingCode(),userId,parlorId:hold.parlorId,stationId:hold.stationId,consoleTypeId:ct._id,date:hold.date,start:fmt(hold.startMin),end:fmt(hold.endMin),startMin:hold.startMin,endMin:hold.endMin,durationHours:hours,gameIds:opts.gameIds||hold.gameIds||[],gameNameSnapshot:hold.gameNameSnapshot,consoleRatePaise:hold.consoleRatePaise,gameRatePaise:hold.gameRatePaise,source:(opts.source||'app') as any,paymentMethod:opts.paymentMethod||(payAt?'counter':undefined),experienceId:hold.experienceId,experienceSlug:hold.experienceSlug?publicSlugFor(hold.experienceSlug):undefined,experienceName:hold.experienceName||hold.experienceNameSnapshot,experienceNameSnapshot:hold.experienceNameSnapshot,playerCount:hold.playerCount||1,pricePerHourPerPersonPaise:hold.pricePerHourPerPersonPaise,subtotalPaise:hasQuote?hold.subtotalPaise:Math.round(priced.subtotal*100),discountPaise:Math.round(discount*100),totalPaise:hasQuote?hold.totalPaise:Math.round((priced.subtotal-discount)*100),idempotencyKey:opts.idempotencyKey||undefined,subtotal:priced.subtotal,tax:0,discount,total:priced.subtotal-discount,couponCode:coupon?.code,paymentStatus:isUpi?'upi_pending':(payAt?'pay_at_parlor':'pending'),status:payAt?'confirmed':'pending',qrToken:qrToken(),scheduledStartAt:hold.scheduledStartAt||istToUtc(hold.date,hold.startMin),scheduledEndAt:hold.scheduledEndAt||istToUtc(hold.date,hold.endMin),durationMinutes:hold.endMin-hold.startMin,startMode:hold.startMode||'SCHEDULED'});
  hold.status='converted'; await hold.save(); if(coupon){ coupon.usedCount++; coupon.usedBy.push(userId); await coupon.save(); } return bk;
 }
 const fmt=(m:number)=>`${String(Math.floor(m/60)).padStart(2,'0')}:${String(Math.floor(m%60)).padStart(2,'0')}`;

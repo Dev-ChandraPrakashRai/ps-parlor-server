@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.extendLabel = void 0;
 exports.istTodayStr = istTodayStr;
 exports.istNowMinutes = istNowMinutes;
 exports.findBookingDoc = findBookingDoc;
@@ -18,6 +19,7 @@ const notification_service_1 = require("./notification.service");
 const flexible_service_1 = require("./flexible.service");
 const models_2 = require("../models");
 const payment_service_1 = require("./payment.service");
+const pricing_1 = require("../utils/pricing");
 // Admin counter operations (Admin Blueprint): mark-paid-and-activate,
 // activate, extend. All money is rupees, dates are Asia/Kolkata wall dates
 // (booking.date 'YYYY-MM-DD' + startMin/endMin), matching the rest of the app.
@@ -186,13 +188,18 @@ async function activateBooking(id) {
         return { booking: b, activated: true, alreadyActive: false, paymentDue: due > 0, amountDue: due, message: 'Slot active ho gaya' };
     });
 }
-// POST /bookings/:id/extend {extraHours:1|2} — checked_in/confirmed only.
+const extendLabel = (minutes) => minutes === 30 ? '30 min' : minutes === 60 ? '1 hr' : minutes === 90 ? '1 hr 30 min' : '2 hr';
+exports.extendLabel = extendLabel;
+// POST /bookings/:id/extend {extraMinutes:30|60|90|120} (legacy extraHours
+// 0.5/1/1.5/2 bhi chalta hai) — checked_in/confirmed only. Charge hourly
+// total (console+game snapshot rate) ka proportional hissa: 30 min = aadha.
 // Conflict = same station, same date, overlapping confirmed/checked_in/
 // pending booking (or a live hold) inside the extended interval -> 409.
-async function extendBooking(id, extraHoursRaw, actor = 'admin', idempotencyKey = '') {
-    const extraHours = +extraHoursRaw;
-    if (extraHours !== 1 && extraHours !== 2)
-        throw err(400, 'INVALID_EXTRA_HOURS', 'extraHours sirf 1 ya 2 ho sakta hai');
+async function extendBooking(id, extra, actor = 'admin', idempotencyKey = '') {
+    const extraMinutes = (extra && typeof extra === 'object')
+        ? (0, pricing_1.resolveExtendMinutes)(extra.extraMinutes, extra.extraHours)
+        : (0, pricing_1.resolveExtendMinutes)(undefined, extra);
+    const extraHours = extraMinutes / 60;
     const first = await findBookingDoc(id);
     if (!first)
         throw err(404, 'NOT_FOUND', 'Booking nahi mili');
@@ -208,7 +215,7 @@ async function extendBooking(id, extraHoursRaw, actor = 'admin', idempotencyKey 
             throw err(422, 'CANNOT_EXTEND', `${b.status} booking extend nahi ho sakti`, String(b._id));
         if (b.paymentStatus === 'upi_pending')
             throw err(422, 'PAYMENT_PENDING', 'Pehle payment verify karo, phir extend hoga', String(b._id));
-        const oldEndMin = b.endMin, newEndMin = oldEndMin + extraHours * 60;
+        const oldEndMin = b.endMin, newEndMin = oldEndMin + extraMinutes;
         if (newEndMin > flexible_service_1.CLOSE_MIN)
             throw err(422, 'ENDS_AFTER_CLOSING', `Extend nahi ho sakta — parlor ${(0, flexible_service_1.fmtMin)(flexible_service_1.CLOSE_MIN)} baje band hota hai`, String(b._id));
         const others = await models_1.Booking.find({
@@ -238,8 +245,8 @@ async function extendBooking(id, extraHoursRaw, actor = 'admin', idempotencyKey 
         if (b.subtotalPaise != null)
             b.subtotalPaise += extraCharge * 100;
         b.scheduledEndAt = (0, flexible_service_1.istToUtc)(b.date, newEndMin);
-        b.durationMinutes = (b.durationMinutes || oldEndMin - b.startMin) + extraHours * 60;
-        b.extensions = [...(b.extensions || []), { extraHours, extraCharge, at: new Date(), originalEndMin: oldEndMin, newEndMin, minutes: extraHours * 60, actor, idempotencyKey: idempotencyKey || undefined }];
+        b.durationMinutes = (b.durationMinutes || oldEndMin - b.startMin) + extraMinutes;
+        b.extensions = [...(b.extensions || []), { extraHours, extraCharge, at: new Date(), originalEndMin: oldEndMin, newEndMin, minutes: extraMinutes, actor, idempotencyKey: idempotencyKey || undefined }];
         if ((wasPaid || (b.extraDue || 0) > 0) && extraCharge > 0) {
             // Already-paid session: the extra is due at the counter. Flipping to
             // pay_at_parlor keeps complete/collect guards honest; extraDue tracks
@@ -249,10 +256,10 @@ async function extendBooking(id, extraHoursRaw, actor = 'admin', idempotencyKey 
         }
         b.version = (b.version || 1) + 1;
         await b.save();
-        await (0, notification_service_1.notify)(String(b.userId), 'booking', 'Session extended', `Booking ${b.code} extended by ${extraHours} hour${extraHours > 1 ? 's' : ''} till ${b.end}. Extra charge ₹${extraCharge}.`, String(b._id)).catch(() => { });
+        await (0, notification_service_1.notify)(String(b.userId), 'booking', 'Session extended', `Booking ${b.code} extended by ${(0, exports.extendLabel)(extraMinutes)} till ${b.end}. Extra charge ₹${extraCharge}.`, String(b._id)).catch(() => { });
         const due = paymentDueOf(b);
-        return { booking: b, extraCharge, extraDue: due, amountDue: due, paidAmount: Math.max(0, (b.total || 0) - due), paymentDue: due > 0,
-            message: `Session ${extraHours} ghanta badh gaya — naya end ${b.end}` };
+        return { booking: b, extraCharge, extraMinutes, extraDue: due, amountDue: due, paidAmount: Math.max(0, (b.total || 0) - due), paymentDue: due > 0,
+            message: `Session ${(0, exports.extendLabel)(extraMinutes)} badh gaya — naya end ${b.end}` };
     });
 }
 // POST /bookings/:id/end-early — record actual end, release remaining time

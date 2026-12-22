@@ -267,7 +267,7 @@ exports.admin.post('/bookings/:id/mark-paid-and-activate', async (req, res, next
     transactionReference: req.body?.transactionReference || req.body?.reference
 })));
 exports.admin.post('/bookings/:id/activate', async (req, res, next) => bookingOp(res, next, () => (0, admin_booking_service_1.activateBooking)(req.params.id)));
-exports.admin.post('/bookings/:id/extend', async (req, res, next) => bookingOp(res, next, () => (0, admin_booking_service_1.extendBooking)(req.params.id, req.body?.extraHours, 'admin', String(req.body?.idempotencyKey || ''))));
+exports.admin.post('/bookings/:id/extend', async (req, res, next) => bookingOp(res, next, () => (0, admin_booking_service_1.extendBooking)(req.params.id, { extraMinutes: req.body?.extraMinutes, extraHours: req.body?.extraHours }, 'admin', String(req.body?.idempotencyKey || ''))));
 exports.admin.post('/bookings/:id/end-early', async (req, res, next) => bookingOp(res, next, () => (0, admin_booking_service_1.endEarly)(req.params.id)));
 // ── walk-in booking ─────────────────────────────────────────────────────────
 // Find-or-create the customer by phone, then run the exact customer flow
@@ -304,8 +304,8 @@ exports.admin.post('/walkin-bookings', async (req, res, next) => {
             user = await models_1.User.create({ name: name || 'Walk-in Guest', phone: norm || '9000000000', phoneSet: !!norm, email: email || undefined, passwordHash: await (0, password_1.hashPassword)(crypto_1.default.randomBytes(16).toString('hex')), role: 'customer' }).catch(async () => models_1.User.findOne({ phone: '9000000000' }));
         const sMin = startMin != null ? +startMin : (0, time_1.toMinutes)(String(start));
         const durH = +durationHours || 1;
-        if (![1, 2, 3].includes(durH))
-            return res.status(400).json({ error: 'INVALID_DURATION', message: 'Duration sirf 1, 2 ya 3 ghante' });
+        if (![0.5, 1, 1.5, 2, 2.5, 3].includes(durH))
+            return res.status(400).json({ error: 'INVALID_DURATION', message: 'Duration 30 min ke steps me 30 min se 3 ghante tak' });
         const eMin = endMin != null ? +endMin : (end && !startNow ? (0, time_1.toMinutes)(String(end)) : sMin + durH * 60);
         let gIds = gameIds;
         if (!gIds && Array.isArray(games) && games.length) {
@@ -316,7 +316,7 @@ exports.admin.post('/walkin-bookings', async (req, res, next) => {
             const st = await models_1.GamingStation.findById(stationId).populate('consoleTypeId');
             experienceSlug = st?.consoleTypeId?.slug;
         }
-        const quote = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceId, experienceSlug, durationHours: (eMin - sMin) / 60, playerCount: players, couponCode: couponCode || undefined });
+        const quote = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceId, experienceSlug, durationHours: (eMin - sMin) / 60, playerCount: players, couponCode: couponCode || undefined, gameIds: gIds || [] });
         let hold;
         try {
             hold = await (0, availability_service_1.createHold)(String(user._id), stationId, date, sMin, eMin, env_1.env.holdMinutes, { experienceId, experienceSlug, playerCount: players, gameIds: gIds || [], quote, couponCode: quote.couponCode || undefined, startMode: startNow ? 'START_NOW' : 'SCHEDULED', skipPastCheck: !!startNow });
@@ -492,7 +492,33 @@ exports.admin.get('/games', async (_req, res, next) => { try {
 catch (e) {
     next(e);
 } });
-const gameFields = (b) => ({ title: b.title, description: b.description, genre: b.genre, cover: b.cover || b.image, multiplayer: b.multiplayer, featured: b.featured, status: b.status || 'active', consoleSlugs: b.consoleSlugs || (Array.isArray(b.platforms) ? b.platforms.map((p) => String(p).toLowerCase()) : undefined) });
+// pricePerHour = console rate ke UPAR extra/hr/person (0 = included).
+// status: active | coming_soon | hidden (purana 'inactive' -> hidden).
+// consoleSlugs: ps4 | ps5 | wheel (Steering Wheel).
+const gameFields = (b) => {
+    const rawStatus = b.status || 'active';
+    const status = rawStatus === 'inactive' ? 'hidden' : rawStatus;
+    const slugs = (b.consoleSlugs || (Array.isArray(b.platforms) ? b.platforms.map((p) => String(p).toLowerCase()) : undefined));
+    return { title: b.title, description: b.description, genre: b.genre, cover: b.cover || b.image, multiplayer: b.multiplayer, featured: b.featured,
+        status: ['active', 'coming_soon', 'hidden'].includes(status) ? status : 'active',
+        pricePerHour: b.pricePerHour != null ? Math.max(0, Math.round(+b.pricePerHour || 0)) : undefined,
+        minPlayers: b.minPlayers != null ? Math.max(1, +b.minPlayers || 1) : undefined,
+        maxPlayers: b.maxPlayers != null ? Math.min(4, Math.max(1, +b.maxPlayers || 4)) : undefined,
+        consoleSlugs: Array.isArray(slugs) ? slugs.map((s) => s === 'steering-wheel' ? 'wheel' : String(s)).filter((s) => ['ps4', 'ps5', 'wheel'].includes(s)) : undefined };
+};
+// GTA VI game <-> GTA6 showcase card ek hi sachai: game extra badle to
+// showcase total (PS5 rate + extra) sync, status bhi sync.
+async function syncGta6ShowcaseFromGame(g) {
+    if (g.slug !== 'gta6')
+        return;
+    const [parlor, ps5] = await Promise.all([models_1.Parlor.findOne(), models_1.ConsoleType.findOne({ slug: 'ps5' })]);
+    const total = (ps5?.pricePerHour || 120) + Math.max(0, +g.pricePerHour || 0);
+    if (parlor) {
+        parlor.gta6Rate = total;
+        await parlor.save();
+    }
+    await models_1.GamingExperience.updateOne({ slug: 'gta6' }, { $set: { pricePerHourPerPersonPaise: total * 100, status: g.status, isActive: true } });
+}
 exports.admin.post('/games', async (req, res, next) => { try {
     const g = await models_1.Game.create(gameFields(req.body || {}));
     ok(res, g);
@@ -510,6 +536,7 @@ exports.admin.put('/games/:id', async (req, res, next) => {
             if (f[k] !== undefined)
                 g[k] = f[k];
         await g.save();
+        await syncGta6ShowcaseFromGame(g).catch(() => { });
         ok(res, g);
     }
     catch (e) {
@@ -977,17 +1004,31 @@ exports.admin.get('/reports', async (req, res, next) => {
 });
 exports.admin.post('/bookings/quote', async (req, res, next) => {
     try {
-        const { stationId, durationHours, couponCode, experienceSlug, experienceId } = req.body || {};
+        const { stationId, durationHours, couponCode, experienceSlug, experienceId, gameIds } = req.body || {};
         const st = await models_1.GamingStation.findById(stationId).populate('consoleTypeId');
         if (!st)
             return res.status(404).json({ error: 'STATION_NOT_FOUND' });
         const hours = +durationHours || 1;
         const players = (0, experiences_1.validatePlayerCount)(req.body?.playerCount ?? 1);
+        if (![0.5, 1, 1.5, 2, 2.5, 3].includes(hours))
+            return res.status(400).json({ error: 'INVALID_DURATION', message: 'Duration 30 min ke steps me 30 min se 3 ghante tak' });
         const slug = experienceSlug || experienceId || st.consoleTypeId?.slug;
         if (experienceSlug || experienceId)
             await (0, availability_service_1.resolveExperience)(String(slug)); // coming_soon/hidden -> 422
-        const hourlyRate = slug ? await (0, experience_service_1.ratePerHourFor)(String(slug)) : (st.consoleTypeId?.pricePerHour || 0);
-        const subtotal = hourlyRate * hours * players;
+        const consoleRate = slug ? await (0, experience_service_1.ratePerHourFor)(String(slug)) : (st.consoleTypeId?.pricePerHour || 0);
+        // Game extra console rate ke upar (sirf active + is console ke games).
+        let gameRate = 0, gameName = '';
+        if (Array.isArray(gameIds) && gameIds.length) {
+            const gs = await models_1.Game.find({ _id: { $in: gameIds } }).lean();
+            const key = slug === 'steering-wheel' ? 'wheel' : slug;
+            const bad = gs.find((g) => g.status !== 'active' || !(g.consoleSlugs || []).includes(key));
+            if (bad)
+                return res.status(422).json({ error: 'GAME_UNAVAILABLE', message: bad.title + ' is console par abhi bookable nahi hai' });
+            gameRate = gs.reduce((s, g) => s + Math.max(0, +g.pricePerHour || 0), 0);
+            gameName = gs.map((g) => g.title).join(', ');
+        }
+        const hourlyRate = consoleRate + gameRate;
+        const subtotal = Math.round(hourlyRate * hours * players);
         let discount = 0;
         if (couponCode) {
             const c = await models_1.Coupon.findOne({ code: String(couponCode).toUpperCase(), active: true });
@@ -996,7 +1037,7 @@ exports.admin.post('/bookings/quote', async (req, res, next) => {
                 discount = Math.min(discount, subtotal);
             }
         }
-        ok(res, { stationId, experienceSlug: slug, hourlyRate, ratePerHour: hourlyRate, durationHours: hours, playerCount: players, subtotal, discount, total: subtotal - discount, expiresAt: new Date(Date.now() + 2 * 60000) });
+        ok(res, { stationId, experienceSlug: slug, hourlyRate, ratePerHour: hourlyRate, consoleRate, gameRate, gameName, durationHours: hours, playerCount: players, subtotal, discount, total: subtotal - discount, expiresAt: new Date(Date.now() + 2 * 60000) });
     }
     catch (e) {
         next(e);
@@ -1113,6 +1154,22 @@ exports.admin.put('/experiences/:slug', async (req, res, next) => {
         await models_1.GamingExperience.findOneAndUpdate({ slug: def.dbSlug }, { $set: set, $setOnInsert: { name: def.name, description: def.description, sortOrder: def.sortOrder,
                 ...(hasRate ? {} : { pricePerHourPerPersonPaise: def.defaultRatePerHour * 100 }),
                 ...(status == null ? { status: def.status } : {}) } }, { upsert: true, new: true });
+        // GTA6 showcase card se rate/status badle to PS5 ke andar wala GTA VI
+        // game bhi sync: extra = total - PS5 rate (kabhi negative nahi).
+        if (def.slug === 'gta6') {
+            const g = await models_1.Game.findOne({ slug: 'gta6' });
+            if (g) {
+                if (hasRate) {
+                    const ps5 = await models_1.ConsoleType.findOne({ slug: 'ps5' });
+                    g.pricePerHour = Math.max(0, Math.round(rate - (ps5?.pricePerHour || 120)));
+                }
+                if (status != null)
+                    g.status = status === 'maintenance' ? 'coming_soon' : status;
+                if (!(g.consoleSlugs || []).includes('ps5'))
+                    g.consoleSlugs = [...(g.consoleSlugs || []), 'ps5'];
+                await g.save();
+            }
+        }
         const rows = await (0, experience_service_1.listExperiences)(true);
         ok(res, rows.find((r) => r.slug === def.slug));
     }

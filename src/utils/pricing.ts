@@ -15,4 +15,23 @@ export function quotePaise(ratePerHourPerPersonPaise:number,hours:number,playerC
   const totalPaise=Math.max(0,subtotalPaise-discountPaise);
   return {valid:true as const,subtotalPaise,discountPaise,totalPaise};
 }
+// Console + game pricing (2026-12-22): total rate/hr/person =
+// console rate + selected game extra(s). Game extra 0 = included.
+export const gameExtraPerHour=(games:any[]=[])=>
+  games.reduce((s,g)=>s+Math.max(0,+g?.pricePerHour||0),0);
+export const DURATIONS_HOURS=[0.5,1,1.5,2,2.5,3];
+export const isValidDurationHours=(h:any)=>DURATIONS_HOURS.includes(+h);
+export const EXTEND_MINUTES=[30,60,90,120];
+// Extend input: extraMinutes (30/60/90/120) preferred; legacy extraHours
+// (0.5/1/1.5/2) still accepted so old clients keep working.
+export function resolveExtendMinutes(extraMinutes?:any,extraHours?:any):number{
+  if(extraMinutes!=null&&extraMinutes!==''){
+    const m=+extraMinutes;
+    if(EXTEND_MINUTES.includes(m)) return m;
+    throw Object.assign(new Error('Extend sirf 30 min, 1 hr, 1 hr 30 min ya 2 hr ho sakta hai'),{status:400,code:'INVALID_EXTRA_HOURS'});
+  }
+  const h=+extraHours;
+  if([0.5,1,1.5,2].includes(h)) return h*60;
+  throw Object.assign(new Error('Extend sirf 30 min, 1 hr, 1 hr 30 min ya 2 hr ho sakta hai'),{status:400,code:'INVALID_EXTRA_HOURS'});
+}
 export const EXPERIENCE_RATES:Record<string,number>={ps4:7000,ps5:12000,gta6:20000,wheel:15000,'steering-wheel':15000};

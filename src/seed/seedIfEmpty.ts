@@ -47,14 +47,29 @@ export async function ensureNovyx(){
   const stBy=(slug:string)=>stations.filter(st=>slugOf(st)===slug).map(st=>st._id);
   const gmBy=(slug:string)=>games.filter(g=>g.status==='active'&&(g.consoleSlugs||[]).includes(slug)).map(g=>g._id);
   const racing=games.filter(g=>g.status==='active'&&/racing/i.test(g.genre||'')).map(g=>g._id);
-  // GTA VI exists only as a Coming Soon experience until the owner confirms.
-  if(!games.some(g=>/gta\s*(vi|6)/i.test(g.title||''))){
-    await Game.create({title:'GTA VI',genre:'Open World',consoleSlugs:['ps5'],description:'GTA VI — coming soon at NOVYX.',multiplayer:'1-2 players',minPlayers:1,maxPlayers:2,featured:true,status:'coming_soon',cover:'/games/gta-v.jpg'});
+  // GTA VI: pehle sirf Coming Soon experience tha; ab PS5 ke andar game hai
+  // (2026-12-22). Ek-baari migration (slug marker se): showcase total
+  // (gta6Rate, jaise 150) - PS5 rate (120) = game extra (30). Admin ki
+  // current status preserve hoti hai — Active card hai to game Active,
+  // Coming Soon hai to game Coming Soon. Uske baad admin Games page se
+  // price/status badalta hai, boot kabhi overwrite nahi karta.
+  let gtaGame=games.find(g=>g.slug==='gta6')||games.find(g=>/gta\s*(vi|6)/i.test(g.title||''));
+  if(!gtaGame){
+    gtaGame=await Game.create({title:'GTA VI',slug:'gta6',genre:'Open World',consoleSlugs:['ps5'],pricePerHour:30,description:'GTA VI — PS5 special game at NOVYX.',multiplayer:'1-2 players',minPlayers:1,maxPlayers:2,featured:true,status:'coming_soon',cover:'/games/gta-v.jpg'});
+  }else if(!gtaGame.slug){
+    const [ps5ct,gtaExp]:any[]=await Promise.all([ConsoleType.findOne({slug:'ps5'}),GamingExperience.findOne({slug:'gta6'})]);
+    const total=parlor?.gta6Rate>0?parlor.gta6Rate:150;
+    gtaGame.slug='gta6';
+    gtaGame.pricePerHour=Math.max(0,Math.round(total-(ps5ct?.pricePerHour||120)));
+    const expStatus=gtaExp?.status||'coming_soon';
+    gtaGame.status=expStatus==='active'?'active':expStatus==='hidden'||expStatus==='inactive'?'hidden':'coming_soon';
+    if(!(gtaGame.consoleSlugs||[]).includes('ps5')) gtaGame.consoleSlugs=[...(gtaGame.consoleSlugs||[]),'ps5'];
+    await gtaGame.save();
   }
   const defs=[
     {slug:'ps4',name:'PS4',description:'Full HD gaming, classic library',pricePerHourPerPersonPaise:7000,compatibleStationIds:stBy('ps4'),compatibleGameIds:gmBy('ps4'),minPlayers:1,maxPlayers:4,status:'active',sortOrder:1},
     {slug:'ps5',name:'PS5',description:'4K • 120 FPS • latest games',pricePerHourPerPersonPaise:12000,compatibleStationIds:stBy('ps5'),compatibleGameIds:gmBy('ps5'),minPlayers:1,maxPlayers:4,status:'active',sortOrder:2},
-    {slug:'gta6',name:'GTA 6 Special',description:'GTA VI special session — coming soon',pricePerHourPerPersonPaise:20000,compatibleStationIds:stBy('ps5'),compatibleGameIds:[],minPlayers:1,maxPlayers:2,status:'coming_soon',sortOrder:3},
+    {slug:'gta6',name:'GTA 6 Special',description:'GTA VI — PS5 ka special game',pricePerHourPerPersonPaise:15000,compatibleStationIds:stBy('ps5'),compatibleGameIds:[],minPlayers:1,maxPlayers:2,status:'coming_soon',sortOrder:3},
     {slug:'steering-wheel',name:'Steering Wheel Racing',description:'Racing rig with steering wheel (Station 1)',pricePerHourPerPersonPaise:15000,compatibleStationIds:stations.filter(st=>(st.equipment||[]).includes('steering-wheel')).map(st=>st._id),compatibleGameIds:racing,minPlayers:1,maxPlayers:2,status:'active',sortOrder:4},
   ];
   for(const d of defs){

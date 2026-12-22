@@ -16,7 +16,7 @@ exports.validateInterval = validateInterval;
 // 17:36 conflicts. Never round an occupied end down.
 const time_1 = require("../utils/time");
 exports.OPEN_MIN = 10 * 60, exports.CLOSE_MIN = 23 * 60;
-exports.DURATIONS_MIN = [60, 120, 180];
+exports.DURATIONS_MIN = [30, 60, 90, 120, 150, 180]; // 30-min increments
 function istParts(now = new Date()) {
     const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).formatToParts(now);
     const g = (t) => +(p.find(x => x.type === t)?.value || 0);
@@ -83,7 +83,7 @@ function fitsAt(busy, startMin, durationMin, bufferMin = 0) {
 function validateInterval(date, startMin, durationMin, now = new Date(), openMin = exports.OPEN_MIN, closeMin = exports.CLOSE_MIN) {
     const err = (status, code, message) => Object.assign(new Error(message), { status, code });
     if (!exports.DURATIONS_MIN.includes(durationMin))
-        throw err(400, 'INVALID_DURATION', 'Duration sirf 1, 2 ya 3 ghante ho sakta hai');
+        throw err(400, 'INVALID_DURATION', 'Duration 30 min ke steps me 30 min se 3 ghante tak ho sakta hai');
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date))
         throw err(400, 'INVALID_DATE', 'Date galat hai');
     const today = (0, exports.istToday)(now);
