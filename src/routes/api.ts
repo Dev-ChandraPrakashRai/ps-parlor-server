@@ -6,6 +6,7 @@ import {slotsFor,createHold,stationsAvailability,flexibleAvailability} from '../
 import {findOrCreateEmailUser,normalizeEmail} from '../services/google-user.service';
 import {isValidWalkinCode} from '../services/walkin.service';
 import {notifyAdminPush} from '../services/push.service'; import {paymentDetectedFor,tryTwoSidedAutoConfirm} from '../services/connect.service'; // admin PWA push, fire-and-forget, no phone/UTR in payload
+import {extendBooking} from '../services/admin-booking.service';
 import {buildUpiUri,buildUpiQueries,resolvePaymentConfig,getOrCreatePaymentAttempt,paymentStatusFor,claimUpiPayment,bookingSummary,amountPaiseOf,verifyPayment} from '../services/payment.service';
 import {razorpayConfig,publicRazorpay,publicGateway,createRazorpayOrder,fetchRazorpayPayment,verifyRazorpayCheckout,jadupeConfig,createJadupeTransaction,checkJadupeStatus,jadupePaymentConfirmed,specStateOf} from '../services/gateway.service';
 export const api=Router(); const ok=(res:any,d:any)=>res.json({data:d});
@@ -95,6 +96,13 @@ api.post('/bookings',requireAuth,async(req:Authed,res,next)=>{try{ const {adminW
 api.get('/bookings',requireAuth,async(req:Authed,res,next)=>{try{ ok(res,await Booking.find({userId:req.user!.id}).sort({createdAt:-1}).limit(100).populate('stationId parlorId gameIds consoleTypeId').lean()); }catch(e){next(e)}});
 api.get('/bookings/:id',requireAuth,async(req:Authed,res,next)=>{try{ const b:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id}).populate('stationId parlorId gameIds consoleTypeId'); if(!b) return res.status(404).json({error:'NOT_FOUND'}); let qr=''; try{ const svg=await QRCode.toString(b.qrToken,{type:'svg',margin:1,width:320}); qr='data:image/svg+xml;utf8,'+encodeURIComponent(svg); }catch{ qr=''; } ok(res,{...b.toObject(),qrDataUrl:qr}); }catch(e){next(e)}});
 api.get('/bookings/verify/:token',async(req,res,next)=>{try{ const b:any=await Booking.findOne({qrToken:req.params.token}).populate('stationId'); if(!b) return res.status(404).json({valid:false}); ok(res,{valid:['confirmed','checked_in'].includes(b.status),code:b.code,status:b.status,date:b.date,start:b.start,end:b.end,station:b.stationId?.name}); }catch(e){next(e)}});
+api.post('/bookings/:id/extend',requireAuth,async(req:Authed,res,next)=>{try{
+  const own:any=await Booking.findOne({_id:req.params.id,userId:req.user!.id}).select('_id');
+  if(!own) return res.status(404).json({error:'NOT_FOUND',message:'Booking nahi mili'});
+  const r:any=await extendBooking(req.params.id,req.body?.extraHours,'user',String(req.body?.idempotencyKey||''));
+  notifyAdminPush({title:'Booking extend hui',body:`${r.booking.code} · naya end ${r.booking.end} · extra ₹${r.extraCharge} · due ₹${r.amountDue}`,url:'/admin/',tag:`extend-${r.booking._id}`});
+  ok(res,{...r,booking:r.booking});
+}catch(e:any){ if(e?.status&&e?.code) return res.status(e.status).json({error:e.code,message:e.message}); next(e); }});
 api.post('/bookings/:id/cancel',requireAuth,async(req:Authed,res,next)=>{try{ const b=await cancelBooking(req.user!.id,req.params.id,req.body.reason); await notify(req.user!.id,'cancellation','Booking cancelled',`Booking ${b.code} cancelled. Refund status: ${b.cancel?.refundStatus||'n/a'}`,String(b._id)); notifyAdminPush({title:'Booking cancel hui',body:`${b.code} · ${b.date} ${b.start}–${b.end} · refund ₹${b.cancel?.refundAmount||0}`,url:'/admin/',tag:`cancelled-${b._id}`}); (req as any).app.get('io')?.emit('booking:cancelled',{id:b._id}); ok(res,b);}catch(e){next(e)}});
 api.post('/bookings/:id/reschedule',requireAuth,async(req:Authed,res,next)=>{try{ const b=await reschedule(req.user!.id,req.params.id,req.body.date,req.body.start,req.body.stationId); await notify(req.user!.id,'reschedule','Booking rescheduled',`Booking ${b.code} moved to ${b.date} ${b.start}`,String(b._id)); ok(res,b);}catch(e){next(e)}});
 // ── Razorpay checkout (keys admin config me encrypted; secret server-only) ──

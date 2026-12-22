@@ -23,6 +23,7 @@ const google_user_service_1 = require("../services/google-user.service");
 const walkin_service_1 = require("../services/walkin.service");
 const push_service_1 = require("../services/push.service");
 const connect_service_1 = require("../services/connect.service"); // admin PWA push, fire-and-forget, no phone/UTR in payload
+const admin_booking_service_1 = require("../services/admin-booking.service");
 const payment_service_1 = require("../services/payment.service");
 const gateway_service_1 = require("../services/gateway.service");
 exports.api = (0, express_1.Router)();
@@ -387,6 +388,21 @@ exports.api.get('/bookings/verify/:token', async (req, res, next) => { try {
 catch (e) {
     next(e);
 } });
+exports.api.post('/bookings/:id/extend', auth_1.requireAuth, async (req, res, next) => {
+    try {
+        const own = await models_1.Booking.findOne({ _id: req.params.id, userId: req.user.id }).select('_id');
+        if (!own)
+            return res.status(404).json({ error: 'NOT_FOUND', message: 'Booking nahi mili' });
+        const r = await (0, admin_booking_service_1.extendBooking)(req.params.id, req.body?.extraHours, 'user', String(req.body?.idempotencyKey || ''));
+        (0, push_service_1.notifyAdminPush)({ title: 'Booking extend hui', body: `${r.booking.code} · naya end ${r.booking.end} · extra ₹${r.extraCharge} · due ₹${r.amountDue}`, url: '/admin/', tag: `extend-${r.booking._id}` });
+        ok(res, { ...r, booking: r.booking });
+    }
+    catch (e) {
+        if (e?.status && e?.code)
+            return res.status(e.status).json({ error: e.code, message: e.message });
+        next(e);
+    }
+});
 exports.api.post('/bookings/:id/cancel', auth_1.requireAuth, async (req, res, next) => { try {
     const b = await (0, booking_service_1.cancelBooking)(req.user.id, req.params.id, req.body.reason);
     await (0, notification_service_1.notify)(req.user.id, 'cancellation', 'Booking cancelled', `Booking ${b.code} cancelled. Refund status: ${b.cancel?.refundStatus || 'n/a'}`, String(b._id));

@@ -64,7 +64,7 @@ admin.get('/stats',async(req,res,next)=>{try{
    Booking.countDocuments(dateQ),
    Booking.aggregate([{$match:dateQ},{$group:{_id:'$status',count:{$sum:1}}}]),
    Payment.find({status:'paid',createdAt:{$gte:new Date(`${from}T00:00:00`),$lte:new Date(`${to}T23:59:59.999`)}}).select('amount').lean(),
-   Booking.find({...dateQ,paymentStatus:'pay_at_parlor',status:{$in:['confirmed','checked_in','completed']}}).select('total').lean(),
+   Booking.find({...dateQ,paymentStatus:'pay_at_parlor',status:{$in:['confirmed','checked_in','completed']}}).select('total extraDue').lean(),
    Booking.find({...dateQ,status:'cancelled'}).select('cancel.refundAmount').lean(),
    GamingStation.countDocuments({status:'active',maintenance:false}),
    GamingStation.countDocuments(),
@@ -73,9 +73,11 @@ admin.get('/stats',async(req,res,next)=>{try{
   ]);
   const byStatus:any={}; for(const r of byStatusRows) byStatus[r._id]=r.count;
   const paidOnline=paidPays.reduce((s:number,p:any)=>s+(p.amount||0),0);
-  const payAtParlor=pap.reduce((s:number,b:any)=>s+(b.total||0),0);
+  // Counter DUE hai, collection nahi: extended booking me sirf extraDue.
+  const payAtParlor=pap.reduce((s:number,b:any)=>s+((b.extraDue||0)>0?b.extraDue:(b.total||0)),0);
   const refunds=cancelled.reduce((s:number,b:any)=>s+(b.cancel?.refundAmount||0),0);
-  const revenue=paidOnline+payAtParlor;
+  // Collection sirf asal paid Payment records se (₹11 paid + ₹22 due = collection ₹11, ₹44 nahi).
+  const revenue=paidOnline;
   const totalPlayers=playerRows[0]?.total||0;
   ok(res,{from,to,totalBookings,byStatus,revenue,paidOnline,payAtParlor,refunds,netRevenue:revenue-refunds,activeStations,totalStations,walkIns,totalPlayers});
 }catch(e){next(e)}});
@@ -120,8 +122,9 @@ admin.post('/bookings/:id/mark-paid',async(req,res,next)=>{try{
   if(b.paymentStatus==='paid') return res.status(400).json({error:'ALREADY_PAID'});
   const ref=String(req.body?.transactionReference||req.body?.reference||'').trim();
   if(ref){ const dup=await Payment.findOne({transactionReference:ref,kind:'collection',status:'paid'}); if(dup) return res.status(409).json({error:'DUPLICATE_REFERENCE',message:'This UPI reference is already recorded for another payment'}); }
-  b.paymentStatus='paid'; if(b.status==='pending') b.status='confirmed'; if(ref) b.paymentReference=ref; b.version=(b.version||1)+1; await b.save();
-  await Payment.create({bookingId:b._id,userId:b.userId,provider:b.paymentMethod==='upi'?'upi':'manual',method:b.paymentMethod==='upi'?'UPI':(req.body?.method||'Cash'),kind:'collection',channel:b.source==='walkin'?'counter':'online',transactionReference:ref||undefined,occurredAt:new Date(),amount:b.total,status:'paid'});
+  const due=(b.extraDue||0)>0?b.extraDue:b.total;
+  b.paymentStatus='paid'; b.extraDue=0; if(b.status==='pending') b.status='confirmed'; if(ref) b.paymentReference=ref; b.version=(b.version||1)+1; await b.save();
+  await Payment.create({bookingId:b._id,userId:b.userId,provider:b.paymentMethod==='upi'?'upi':'manual',method:b.paymentMethod==='upi'?'UPI':(req.body?.method||'Cash'),kind:'collection',channel:b.source==='walkin'?'counter':'online',transactionReference:ref||undefined,occurredAt:new Date(),amount:due,status:'paid'});
   await syncAttemptVerified(b,ref||undefined);
   await notify(String(b.userId),'payment','Payment confirmed',`Payment for booking ${b.code} is confirmed. Your slot is booked!`,String(b._id));
   ok(res,await bookingDetail(req.params.id));
@@ -159,7 +162,7 @@ admin.post('/bookings/:id/mark-paid-and-activate',async(req,res,next)=>
 admin.post('/bookings/:id/activate',async(req,res,next)=>
   bookingOp(res,next,()=>activateBooking(req.params.id)));
 admin.post('/bookings/:id/extend',async(req,res,next)=>
-  bookingOp(res,next,()=>extendBooking(req.params.id,req.body?.extraHours)));
+  bookingOp(res,next,()=>extendBooking(req.params.id,req.body?.extraHours,'admin',String(req.body?.idempotencyKey||''))));
 admin.post('/bookings/:id/end-early',async(req,res,next)=>
   bookingOp(res,next,()=>endEarly(req.params.id)));
 

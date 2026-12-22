@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.isValidUtr = exports.amountPaiseOf = exports.paymentErr = exports.ACTIVE_ATTEMPT_STATUSES = exports.PAYMENT_ATTEMPT_TTL_MS = void 0;
+exports.isValidUtr = exports.amountDueOf = exports.amountPaiseOf = exports.paymentErr = exports.ACTIVE_ATTEMPT_STATUSES = exports.PAYMENT_ATTEMPT_TTL_MS = void 0;
 exports.cleanTn = cleanTn;
 exports.buildUpiQueries = buildUpiQueries;
 exports.buildUpiUri = buildUpiUri;
@@ -211,12 +211,16 @@ function mergePaymentConfig(existing, input) {
 }
 // ── attempt helpers ─────────────────────────────────────────────────────────
 // Authoritative amount: booking total (rupees) -> integer paise.
-const amountPaiseOf = (b) => b?.total != null ? Math.round(+b.total * 100) : Math.round(+b?.totalPaise || 0);
+// Payable NOW: extended paid booking me sirf extraDue (₹22), total dobara nahi.
+const amountPaiseOf = (b) => (b?.extraDue || 0) > 0 ? Math.round(+b.extraDue * 100) :
+    b?.total != null ? Math.round(+b.total * 100) : Math.round(+b?.totalPaise || 0);
 exports.amountPaiseOf = amountPaiseOf;
+const amountDueOf = (b) => (0, exports.amountPaiseOf)(b) / 100;
+exports.amountDueOf = amountDueOf;
 function bookingSummary(b) {
     const st = b.stationId && typeof b.stationId === 'object' ? b.stationId : null;
     const ct = b.consoleTypeId && typeof b.consoleTypeId === 'object' ? b.consoleTypeId : null;
-    return { id: String(b._id), code: b.code, total: b.total, amountPaise: (0, exports.amountPaiseOf)(b),
+    return { id: String(b._id), code: b.code, total: b.total, amountDue: (0, exports.amountDueOf)(b), paidAmount: Math.max(0, (b.total || 0) - (0, exports.amountDueOf)(b)), extraDue: b.extraDue || 0, amountPaise: (0, exports.amountPaiseOf)(b),
         status: b.status, paymentStatus: b.paymentStatus, date: b.date, start: b.start, end: b.end,
         // NOVYX Pay checkout summary (spec §5): jo field hai wahi jata hai.
         stationName: st?.name || undefined, consoleName: ct?.name || undefined,
@@ -343,7 +347,7 @@ async function expireAttemptIfNeeded(booking, attempt, now = new Date()) {
     await attempt.save();
     if (booking.status === 'pending')
         booking.status = 'expired';
-    if (['upi_pending', 'pending'].includes(booking.paymentStatus))
+    if (booking.status === 'expired' && ['upi_pending', 'pending'].includes(booking.paymentStatus))
         booking.paymentStatus = 'failed';
     booking.version = (booking.version || 1) + 1;
     await booking.save();
@@ -371,7 +375,8 @@ async function getOrCreatePaymentAttempt(booking, parlor, now = new Date(), deps
     }
     if (booking.status === 'expired' || booking.status === 'payment_failed')
         return { attempt: await latestAttempt(booking._id), config, expired: true, alreadyPaid: false };
-    if (!['upi_pending', 'pending'].includes(booking.paymentStatus) ||
+    if (!(['upi_pending', 'pending'].includes(booking.paymentStatus) ||
+        (booking.paymentStatus === 'pay_at_parlor' && (booking.extraDue || 0) > 0)) ||
         ['cancelled', 'completed'].includes(booking.status))
         throw (0, exports.paymentErr)(400, 'BOOKING_NOT_PAYABLE', `Booking ${booking.code} is not awaiting UPI payment (${booking.status}/${booking.paymentStatus})`);
     if (!config.recipientVpa)
@@ -565,6 +570,7 @@ async function verifyPayment(booking, attempt, opts = {}) {
     }
     const wasPaid = booking.paymentStatus === 'paid';
     booking.paymentStatus = 'paid';
+    booking.extraDue = 0;
     if (attempt?.paymentProvider === 'razorpay')
         booking.paymentMethod = 'razorpay';
     if (['pending', 'expired', 'payment_failed'].includes(booking.status))

@@ -80,7 +80,7 @@ exports.admin.get('/stats', async (req, res, next) => {
             models_1.Booking.countDocuments(dateQ),
             models_1.Booking.aggregate([{ $match: dateQ }, { $group: { _id: '$status', count: { $sum: 1 } } }]),
             models_1.Payment.find({ status: 'paid', createdAt: { $gte: new Date(`${from}T00:00:00`), $lte: new Date(`${to}T23:59:59.999`) } }).select('amount').lean(),
-            models_1.Booking.find({ ...dateQ, paymentStatus: 'pay_at_parlor', status: { $in: ['confirmed', 'checked_in', 'completed'] } }).select('total').lean(),
+            models_1.Booking.find({ ...dateQ, paymentStatus: 'pay_at_parlor', status: { $in: ['confirmed', 'checked_in', 'completed'] } }).select('total extraDue').lean(),
             models_1.Booking.find({ ...dateQ, status: 'cancelled' }).select('cancel.refundAmount').lean(),
             models_1.GamingStation.countDocuments({ status: 'active', maintenance: false }),
             models_1.GamingStation.countDocuments(),
@@ -91,9 +91,11 @@ exports.admin.get('/stats', async (req, res, next) => {
         for (const r of byStatusRows)
             byStatus[r._id] = r.count;
         const paidOnline = paidPays.reduce((s, p) => s + (p.amount || 0), 0);
-        const payAtParlor = pap.reduce((s, b) => s + (b.total || 0), 0);
+        // Counter DUE hai, collection nahi: extended booking me sirf extraDue.
+        const payAtParlor = pap.reduce((s, b) => s + ((b.extraDue || 0) > 0 ? b.extraDue : (b.total || 0)), 0);
         const refunds = cancelled.reduce((s, b) => s + (b.cancel?.refundAmount || 0), 0);
-        const revenue = paidOnline + payAtParlor;
+        // Collection sirf asal paid Payment records se (₹11 paid + ₹22 due = collection ₹11, ₹44 nahi).
+        const revenue = paidOnline;
         const totalPlayers = playerRows[0]?.total || 0;
         ok(res, { from, to, totalBookings, byStatus, revenue, paidOnline, payAtParlor, refunds, netRevenue: revenue - refunds, activeStations, totalStations, walkIns, totalPlayers });
     }
@@ -200,14 +202,16 @@ exports.admin.post('/bookings/:id/mark-paid', async (req, res, next) => {
             if (dup)
                 return res.status(409).json({ error: 'DUPLICATE_REFERENCE', message: 'This UPI reference is already recorded for another payment' });
         }
+        const due = (b.extraDue || 0) > 0 ? b.extraDue : b.total;
         b.paymentStatus = 'paid';
+        b.extraDue = 0;
         if (b.status === 'pending')
             b.status = 'confirmed';
         if (ref)
             b.paymentReference = ref;
         b.version = (b.version || 1) + 1;
         await b.save();
-        await models_1.Payment.create({ bookingId: b._id, userId: b.userId, provider: b.paymentMethod === 'upi' ? 'upi' : 'manual', method: b.paymentMethod === 'upi' ? 'UPI' : (req.body?.method || 'Cash'), kind: 'collection', channel: b.source === 'walkin' ? 'counter' : 'online', transactionReference: ref || undefined, occurredAt: new Date(), amount: b.total, status: 'paid' });
+        await models_1.Payment.create({ bookingId: b._id, userId: b.userId, provider: b.paymentMethod === 'upi' ? 'upi' : 'manual', method: b.paymentMethod === 'upi' ? 'UPI' : (req.body?.method || 'Cash'), kind: 'collection', channel: b.source === 'walkin' ? 'counter' : 'online', transactionReference: ref || undefined, occurredAt: new Date(), amount: due, status: 'paid' });
         await (0, payment_service_1.syncAttemptVerified)(b, ref || undefined);
         await (0, notification_service_1.notify)(String(b.userId), 'payment', 'Payment confirmed', `Payment for booking ${b.code} is confirmed. Your slot is booked!`, String(b._id));
         ok(res, await bookingDetail(req.params.id));
@@ -263,7 +267,7 @@ exports.admin.post('/bookings/:id/mark-paid-and-activate', async (req, res, next
     transactionReference: req.body?.transactionReference || req.body?.reference
 })));
 exports.admin.post('/bookings/:id/activate', async (req, res, next) => bookingOp(res, next, () => (0, admin_booking_service_1.activateBooking)(req.params.id)));
-exports.admin.post('/bookings/:id/extend', async (req, res, next) => bookingOp(res, next, () => (0, admin_booking_service_1.extendBooking)(req.params.id, req.body?.extraHours)));
+exports.admin.post('/bookings/:id/extend', async (req, res, next) => bookingOp(res, next, () => (0, admin_booking_service_1.extendBooking)(req.params.id, req.body?.extraHours, 'admin', String(req.body?.idempotencyKey || ''))));
 exports.admin.post('/bookings/:id/end-early', async (req, res, next) => bookingOp(res, next, () => (0, admin_booking_service_1.endEarly)(req.params.id)));
 // ── walk-in booking ─────────────────────────────────────────────────────────
 // Find-or-create the customer by phone, then run the exact customer flow

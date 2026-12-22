@@ -166,7 +166,7 @@ export async function activateBooking(id:string){
 // POST /bookings/:id/extend {extraHours:1|2} — checked_in/confirmed only.
 // Conflict = same station, same date, overlapping confirmed/checked_in/
 // pending booking (or a live hold) inside the extended interval -> 409.
-export async function extendBooking(id:string,extraHoursRaw:any){
+export async function extendBooking(id:string,extraHoursRaw:any,actor='admin',idempotencyKey=''){
   const extraHours=+extraHoursRaw;
   if(extraHours!==1&&extraHours!==2)
     throw err(400,'INVALID_EXTRA_HOURS','extraHours sirf 1 ya 2 ho sakta hai');
@@ -176,8 +176,14 @@ export async function extendBooking(id:string,extraHoursRaw:any){
   // station+date can never race into a double-booking.
   return withLock(`${first.stationId}:${first.date}`,async()=>{
     const b:any=await Booking.findById(first._id);
+    if(idempotencyKey&&(b.extensions||[]).some((e:any)=>e.idempotencyKey===idempotencyKey)){
+      const due=paymentDueOf(b);
+      return {booking:b,extraCharge:0,extraDue:due,amountDue:due,paidAmount:Math.max(0,(b.total||0)-due),paymentDue:due>0,idempotent:true,message:'Session pehle hi extend ho chuka hai'};
+    }
     if(!['checked_in','confirmed'].includes(b.status))
       throw err(422,'CANNOT_EXTEND',`${b.status} booking extend nahi ho sakti`,String(b._id));
+    if(b.paymentStatus==='upi_pending')
+      throw err(422,'PAYMENT_PENDING','Pehle payment verify karo, phir extend hoga',String(b._id));
     const oldEndMin=b.endMin, newEndMin=oldEndMin+extraHours*60;
     if(newEndMin>CLOSE_MIN)
       throw err(422,'ENDS_AFTER_CLOSING',`Extend nahi ho sakta — parlor ${fmtMin(CLOSE_MIN)} baje band hota hai`,String(b._id));
@@ -189,14 +195,14 @@ export async function extendBooking(id:string,extraHoursRaw:any){
     const conflict=findExtendConflict(others,String(b._id),oldEndMin,newEndMin);
     if(conflict){
       const e:any=err(409,'EXTEND_CONFLICT',
-        `Extend nahi ho sakta — ${conflict.start} par agli booking (${conflict.code}) hai`,String(b._id));
+        `Slot book hai — ${conflict.start} par agli booking hai. Khali slot me extend karein`,String(b._id));
       e.nextBookingId=String(conflict._id);
       throw e;
     }
     const holds:any[]=await BookingHold.find({stationId:b.stationId,date:b.date,status:'active',expiresAt:{$gt:new Date()}});
     const holdConflict=holds.find((h:any)=>overlaps(oldEndMin,newEndMin,h.startMin,h.endMin));
     if(holdConflict)
-      throw err(409,'EXTEND_CONFLICT','Extend nahi ho sakta — is time par koi customer booking kar raha hai (hold active hai)',String(b._id));
+      throw err(409,'EXTEND_CONFLICT','Slot book hai — is time par koi customer booking kar raha hai. Khali slot me extend karein',String(b._id));
 
     const extraCharge=extraChargeFor(b,extraHours);
     const wasPaid=b.paymentStatus==='paid';
@@ -207,8 +213,8 @@ export async function extendBooking(id:string,extraHoursRaw:any){
     if(b.subtotal!=null) b.subtotal+=extraCharge;
     if(b.subtotalPaise!=null) b.subtotalPaise+=extraCharge*100;
     b.scheduledEndAt=istToUtc(b.date,newEndMin); b.durationMinutes=(b.durationMinutes||oldEndMin-b.startMin)+extraHours*60;
-    b.extensions=[...(b.extensions||[]),{extraHours,extraCharge,at:new Date(),originalEndMin:oldEndMin,newEndMin,minutes:extraHours*60,actor:'admin'}];
-    if(wasPaid&&extraCharge>0){
+    b.extensions=[...(b.extensions||[]),{extraHours,extraCharge,at:new Date(),originalEndMin:oldEndMin,newEndMin,minutes:extraHours*60,actor,idempotencyKey:idempotencyKey||undefined}];
+    if((wasPaid||(b.extraDue||0)>0)&&extraCharge>0){
       // Already-paid session: the extra is due at the counter. Flipping to
       // pay_at_parlor keeps complete/collect guards honest; extraDue tracks
       // exactly how much beyond the collected money is owed.
@@ -220,7 +226,8 @@ export async function extendBooking(id:string,extraHoursRaw:any){
     await notify(String(b.userId),'booking','Session extended',
       `Booking ${b.code} extended by ${extraHours} hour${extraHours>1?'s':''} till ${b.end}. Extra charge ₹${extraCharge}.`,
       String(b._id)).catch(()=>{});
-    return {booking:b,extraCharge,extraDue:paymentDueOf(b),paymentDue:paymentDueOf(b)>0,
+    const due=paymentDueOf(b);
+    return {booking:b,extraCharge,extraDue:due,amountDue:due,paidAmount:Math.max(0,(b.total||0)-due),paymentDue:due>0,
       message:`Session ${extraHours} ghanta badh gaya — naya end ${b.end}`};
   });
 }
