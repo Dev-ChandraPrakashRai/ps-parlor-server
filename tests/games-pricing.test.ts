@@ -88,13 +88,18 @@ describe('console+games E2E (in-memory)',()=>{
     expect(q.total).toBe(225);
     expect(q.gameName).toBe('GTA VI');
   });
-  it('players game par lock: bheja count ignore, game ke set players hi lage',async()=>{
-    // GTA 6 me 1 player set hai — 4 bhejne par bhi total 150 hi
-    const q1:any=await quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:4,gameIds:[String(gta._id)]});
-    expect(q1.playerCount).toBe(1); expect(q1.total).toBe(150);
-    // FC 26 me 2 players set hain — 1 bhejne par bhi 2 ka total
-    const q2:any=await quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:1,gameIds:[String(fc._id)]});
+  it('players fix nahi, game ke set players MAX: 1..max select, zyada reject',async()=>{
+    // FC 26 max 2: 1 player select ho sakta hai, total 1 ka
+    const q1:any=await quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:1,gameIds:[String(fc._id)]});
+    expect(q1.playerCount).toBe(1); expect(q1.total).toBe(120);
+    // 2 players = max, total 2 ka
+    const q2:any=await quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:2,gameIds:[String(fc._id)]});
     expect(q2.playerCount).toBe(2); expect(q2.total).toBe(240);
+    // max se zyada reject (FC max 2 par 3, GTA max 1 par 4)
+    await expect(quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:3,gameIds:[String(fc._id)]}))
+      .rejects.toMatchObject({code:'PLAYER_COUNT_INVALID'});
+    await expect(quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:4,gameIds:[String(gta._id)]}))
+      .rejects.toMatchObject({code:'PLAYER_COUNT_INVALID'});
   });
   it('quote included game = sirf console rate; gta6 console select reject',async()=>{
     const q:any=await quoteBooking(String(user._id),{experienceSlug:'ps5',durationHours:1,playerCount:2,gameIds:[String(fc._id)]});
@@ -127,7 +132,7 @@ describe('console+games E2E (in-memory)',()=>{
   });
 });
 
-describe('game players lock helper',()=>{
+describe('game players max helper',()=>{
   it('players field 1-4 clamp, legacy multiplayer parse',()=>{
     expect(gamePlayersOf({players:3})).toBe(3);
     expect(gamePlayersOf({players:9})).toBe(4);

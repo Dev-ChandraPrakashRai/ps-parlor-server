@@ -584,6 +584,8 @@ admin.post('/bookings/quote',async(req,res,next)=>{try{
     const key=slug==='steering-wheel'?'wheel':slug;
     const bad=gs.find((g:any)=>g.status!=='active'||!(g.consoleSlugs||[]).includes(key));
     if(bad) return res.status(422).json({error:'GAME_UNAVAILABLE',message:bad.title+' is console par abhi bookable nahi hai'});
+    const gameMax=gs.length?gamePlayersOf(gs[0]):null;
+    if(gameMax!=null&&(players<1||players>gameMax)) return res.status(422).json({error:'PLAYER_COUNT_INVALID',message:`Is game me 1-${gameMax} players ho sakte hain`});
     gameRate=gs.reduce((s:number,g:any)=>s+Math.max(0,+g.pricePerHour||0),0);
     gameName=gs.map((g:any)=>g.title).join(', ');
   }

@@ -1062,6 +1062,9 @@ exports.admin.post('/bookings/quote', async (req, res, next) => {
             const bad = gs.find((g) => g.status !== 'active' || !(g.consoleSlugs || []).includes(key));
             if (bad)
                 return res.status(422).json({ error: 'GAME_UNAVAILABLE', message: bad.title + ' is console par abhi bookable nahi hai' });
+            const gameMax = gs.length ? (0, pricing_1.gamePlayersOf)(gs[0]) : null;
+            if (gameMax != null && (players < 1 || players > gameMax))
+                return res.status(422).json({ error: 'PLAYER_COUNT_INVALID', message: `Is game me 1-${gameMax} players ho sakte hain` });
             gameRate = gs.reduce((s, g) => s + Math.max(0, +g.pricePerHour || 0), 0);
             gameName = gs.map((g) => g.title).join(', ');
         }

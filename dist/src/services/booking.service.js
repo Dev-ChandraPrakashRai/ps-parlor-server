@@ -53,9 +53,10 @@ async function quoteBooking(userId, opts) {
         const notActive = games.find((g) => g.status !== 'active');
         if (notActive)
             throw Object.assign(new Error(notActive.title + (notActive.status === 'coming_soon' ? ' abhi coming soon hai — booking jald start hogi' : ' abhi available nahi hai')), { status: 422, code: 'GAME_UNAVAILABLE' });
-        // Players game decide karta hai: admin ne game me jitne set kiye,
-        // slot me utne hi — bheja hua playerCount ignore hota hai.
-        players = (0, pricing_1.lockedPlayerCount)(games) ?? players;
+        // Players: game ke set players MAX hain; user 1..max chun sakta hai.
+        const maxP = (0, pricing_1.maxGamePlayers)(games);
+        if (maxP != null && (players < 1 || players > maxP))
+            throw Object.assign(new Error(`Is game me 1-${maxP} players ho sakte hain`), { status: 422, code: 'PLAYER_COUNT_INVALID' });
         if (players < (exp.minPlayers || 1) || players > (exp.maxPlayers || 4))
             throw Object.assign(new Error(`Players ${exp.minPlayers || 1}-${exp.maxPlayers || 4} ke beech hone chahiye`), { status: 422, code: 'PLAYER_COUNT_INVALID' });
     }
@@ -108,12 +109,7 @@ async function createBookingFromHold(userId, holdId, opts) {
     const wantGameIds = (opts.gameIds || hold.gameIds || []).map(String);
     const holdGameIds = (hold.gameIds || []).map(String);
     const gamesChanged = wantGameIds.length !== holdGameIds.length || wantGameIds.some((id) => !holdGameIds.includes(id));
-    if (wantGameIds.length) {
-        const gs = await models_1.Game.find({ _id: { $in: wantGameIds } }).lean();
-        const locked = (0, pricing_1.lockedPlayerCount)(gs);
-        if (locked)
-            wantPlayers = locked;
-    }
+    // Players fix nahi: user ka count 1..game-max re-quote/validate me check hota hai.
     if (wantSlug && (wantPlayers !== (hold.playerCount || 1) || gamesChanged || (0, experiences_1.publicSlugFor)(String(wantSlug)) !== (0, experiences_1.publicSlugFor)(String(hold.experienceSlug || '')) || hold.totalPaise == null || (opts.couponCode && opts.couponCode.toUpperCase() !== (hold.couponCode || '').toUpperCase()))) {
         const exp = await (0, availability_service_1.resolveExperience)(String(wantSlug));
         await (0, availability_service_1.validateExperienceForStation)(exp, String(hold.stationId), wantPlayers, wantGameIds);

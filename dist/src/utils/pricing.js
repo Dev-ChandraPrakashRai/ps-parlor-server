@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.EXPERIENCE_RATES = exports.EXTEND_MINUTES = exports.isValidDurationHours = exports.DURATIONS_HOURS = exports.lockedPlayerCount = exports.gameExtraPerHour = void 0;
+exports.EXPERIENCE_RATES = exports.EXTEND_MINUTES = exports.isValidDurationHours = exports.DURATIONS_HOURS = exports.lockedPlayerCount = exports.maxGamePlayers = exports.gameExtraPerHour = void 0;
 exports.applyCoupon = applyCoupon;
 exports.priceFor = priceFor;
 exports.quotePaise = quotePaise;
@@ -30,10 +30,11 @@ function quotePaise(ratePerHourPerPersonPaise, hours, playerCount, coupon) {
 // console rate + selected game extra(s). Game extra 0 = included.
 const gameExtraPerHour = (games = []) => games.reduce((s, g) => s + Math.max(0, +g?.pricePerHour || 0), 0);
 exports.gameExtraPerHour = gameExtraPerHour;
-// Game players lock (2026-12-22): admin har game me players set karta hai
-// (dropdown 1-4); booking me slot ke players wahi honge, user badal nahi
-// sakta. Purane game (players field nahi) ke liye multiplayer text ka
-// bada number ("1-2 players" -> 2) set players mana jata hai.
+// Game players max (2026-12-23 owner): admin har game me players set
+// karta hai (dropdown 1-4) — wo MAX hai, fix nahi. User 1..max me se
+// - player + stepper se chunta hai; server 1 se kam ya max se zyada
+// reject karta hai. Purane game (players field nahi) ke liye
+// multiplayer text ka bada number ("1-2 players" -> 2) max mana jata hai.
 function gamePlayersOf(g) {
     const p = Math.floor(+g?.players || 0);
     if (p >= 1)
@@ -43,8 +44,10 @@ function gamePlayersOf(g) {
         return Math.min(4, Math.max(1, Math.max(...nums)));
     return 1;
 }
-const lockedPlayerCount = (games = []) => games.length ? gamePlayersOf(games[0]) : null;
-exports.lockedPlayerCount = lockedPlayerCount;
+const maxGamePlayers = (games = []) => games.length ? gamePlayersOf(games[0]) : null;
+exports.maxGamePlayers = maxGamePlayers;
+// Purana naam compat ke liye (ab ye MAX hai, lock nahi).
+exports.lockedPlayerCount = exports.maxGamePlayers;
 exports.DURATIONS_HOURS = [0.5, 1, 1.5, 2, 2.5, 3];
 const isValidDurationHours = (h) => exports.DURATIONS_HOURS.includes(+h);
 exports.isValidDurationHours = isValidDurationHours;

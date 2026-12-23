@@ -90,15 +90,20 @@ const admin_booking_service_2 = require("../src/services/admin-booking.service")
         (0, vitest_1.expect)(q.total).toBe(225);
         (0, vitest_1.expect)(q.gameName).toBe('GTA VI');
     });
-    (0, vitest_1.it)('players game par lock: bheja count ignore, game ke set players hi lage', async () => {
-        // GTA 6 me 1 player set hai — 4 bhejne par bhi total 150 hi
-        const q1 = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 4, gameIds: [String(gta._id)] });
+    (0, vitest_1.it)('players fix nahi, game ke set players MAX: 1..max select, zyada reject', async () => {
+        // FC 26 max 2: 1 player select ho sakta hai, total 1 ka
+        const q1 = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 1, gameIds: [String(fc._id)] });
         (0, vitest_1.expect)(q1.playerCount).toBe(1);
-        (0, vitest_1.expect)(q1.total).toBe(150);
-        // FC 26 me 2 players set hain — 1 bhejne par bhi 2 ka total
-        const q2 = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 1, gameIds: [String(fc._id)] });
+        (0, vitest_1.expect)(q1.total).toBe(120);
+        // 2 players = max, total 2 ka
+        const q2 = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 2, gameIds: [String(fc._id)] });
         (0, vitest_1.expect)(q2.playerCount).toBe(2);
         (0, vitest_1.expect)(q2.total).toBe(240);
+        // max se zyada reject (FC max 2 par 3, GTA max 1 par 4)
+        await (0, vitest_1.expect)((0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 3, gameIds: [String(fc._id)] }))
+            .rejects.toMatchObject({ code: 'PLAYER_COUNT_INVALID' });
+        await (0, vitest_1.expect)((0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 4, gameIds: [String(gta._id)] }))
+            .rejects.toMatchObject({ code: 'PLAYER_COUNT_INVALID' });
     });
     (0, vitest_1.it)('quote included game = sirf console rate; gta6 console select reject', async () => {
         const q = await (0, booking_service_1.quoteBooking)(String(user._id), { experienceSlug: 'ps5', durationHours: 1, playerCount: 2, gameIds: [String(fc._id)] });
@@ -131,7 +136,7 @@ const admin_booking_service_2 = require("../src/services/admin-booking.service")
         (0, vitest_1.expect)(again.extraCharge).toBe(0);
     });
 });
-(0, vitest_1.describe)('game players lock helper', () => {
+(0, vitest_1.describe)('game players max helper', () => {
     (0, vitest_1.it)('players field 1-4 clamp, legacy multiplayer parse', () => {
         (0, vitest_1.expect)((0, pricing_1.gamePlayersOf)({ players: 3 })).toBe(3);
         (0, vitest_1.expect)((0, pricing_1.gamePlayersOf)({ players: 9 })).toBe(4);

@@ -1,4 +1,4 @@
-import crypto from 'crypto'; import {Booking,BookingHold,ConsoleType,Coupon,GamingStation,Parlor,Game} from '../models'; import {applyCoupon,priceFor,quotePaise,gameExtraPerHour,lockedPlayerCount,isValidDurationHours} from '../utils/pricing'; import {resolveExperience,validateExperienceForStation} from './availability.service'; import {ratePaiseFor} from './experience.service'; import {publicSlugFor,validatePlayerCount,gameConsoleKey} from '../config/experiences'; import {bookingCode,qrToken} from '../utils/tokens'; import {isFree} from './availability.service'; import {toMinutes} from '../utils/time'; import {isValidWalkinCode} from './walkin.service'; import {istToUtc,validateInterval} from './flexible.service';
+import crypto from 'crypto'; import {Booking,BookingHold,ConsoleType,Coupon,GamingStation,Parlor,Game} from '../models'; import {applyCoupon,priceFor,quotePaise,gameExtraPerHour,maxGamePlayers,isValidDurationHours} from '../utils/pricing'; import {resolveExperience,validateExperienceForStation} from './availability.service'; import {ratePaiseFor} from './experience.service'; import {publicSlugFor,validatePlayerCount,gameConsoleKey} from '../config/experiences'; import {bookingCode,qrToken} from '../utils/tokens'; import {isFree} from './availability.service'; import {toMinutes} from '../utils/time'; import {isValidWalkinCode} from './walkin.service'; import {istToUtc,validateInterval} from './flexible.service';
 export async function validateCoupon(code:string,userId:string,subtotal:number){ const c:any=await Coupon.findOne({code:code.toUpperCase(),active:true}); if(!c) return {valid:false,reason:'Invalid coupon'}; const now=new Date(); if(c.startsAt&&now<c.startsAt) return {valid:false,reason:'Coupon not started'}; if(c.endsAt&&now>c.endsAt) return {valid:false,reason:'Coupon expired'}; if(c.totalLimit&&c.usedCount>=c.totalLimit) return {valid:false,reason:'Coupon usage limit reached'}; const used=c.usedBy.filter((u:any)=>String(u)===userId).length; if(used>=(c.perUserLimit||1)) return {valid:false,reason:'You have already used this coupon'}; const r=applyCoupon(subtotal,c); return {...r,coupon:c}; }
 export async function quoteBooking(userId:string,opts:{experienceId?:string;experienceSlug?:string;durationHours:number;playerCount:number;couponCode?:string;gameId?:string;gameIds?:string[]}){
  const exp=await resolveExperience(opts.experienceSlug||opts.experienceId);
@@ -20,9 +20,9 @@ export async function quoteBooking(userId:string,opts:{experienceId?:string;expe
    if(wrong) throw Object.assign(new Error(wrong.title+' is console par available nahi hai'),{status:400,code:'GAME_INCOMPATIBLE'});
    const notActive=games.find((g:any)=>g.status!=='active');
    if(notActive) throw Object.assign(new Error(notActive.title+(notActive.status==='coming_soon'?' abhi coming soon hai — booking jald start hogi':' abhi available nahi hai')),{status:422,code:'GAME_UNAVAILABLE'});
-   // Players game decide karta hai: admin ne game me jitne set kiye,
-   // slot me utne hi — bheja hua playerCount ignore hota hai.
-   players=lockedPlayerCount(games)??players;
+   // Players: game ke set players MAX hain; user 1..max chun sakta hai.
+   const maxP=maxGamePlayers(games);
+   if(maxP!=null&&(players<1||players>maxP)) throw Object.assign(new Error(`Is game me 1-${maxP} players ho sakte hain`),{status:422,code:'PLAYER_COUNT_INVALID'});
    if(players<(exp.minPlayers||1)||players>(exp.maxPlayers||4)) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${exp.maxPlayers||4} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
  }
  const gameRatePaise=Math.round(gameExtraPerHour(games)*100);
@@ -51,7 +51,7 @@ export async function createBookingFromHold(userId:string,holdId:string,opts:{ga
  const wantGameIds=(opts.gameIds||hold.gameIds||[]).map(String);
  const holdGameIds=(hold.gameIds||[]).map(String);
  const gamesChanged=wantGameIds.length!==holdGameIds.length||wantGameIds.some((id:string)=>!holdGameIds.includes(id));
- if(wantGameIds.length){ const gs:any[]=await Game.find({_id:{$in:wantGameIds}}).lean(); const locked=lockedPlayerCount(gs); if(locked) wantPlayers=locked; }
+ // Players fix nahi: user ka count 1..game-max re-quote/validate me check hota hai.
  if(wantSlug&&(wantPlayers!==(hold.playerCount||1)||gamesChanged||publicSlugFor(String(wantSlug))!==publicSlugFor(String(hold.experienceSlug||''))||hold.totalPaise==null||(opts.couponCode&&opts.couponCode.toUpperCase()!==(hold.couponCode||'').toUpperCase()))){
    const exp=await resolveExperience(String(wantSlug));
    await validateExperienceForStation(exp,String(hold.stationId),wantPlayers,wantGameIds);

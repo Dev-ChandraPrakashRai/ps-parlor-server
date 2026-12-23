@@ -107,10 +107,11 @@ export async function validateExperienceForStation(exp:any,stationId:string,play
      if(wrong) throw Object.assign(new Error(wrong.title+' is console par available nahi hai'),{status:400,code:'GAME_INCOMPATIBLE'});
      const notActive=gs.find(g=>g.status!=='active');
      if(notActive) throw Object.assign(new Error(notActive.title+(notActive.status==='coming_soon'?' abhi coming soon hai — booking jald start hogi':' abhi available nahi hai')),{status:422,code:'GAME_UNAVAILABLE'});
-     // Players game ke set number par lock: bheja count ignore, sirf
-     // station capacity / experience range se check hota hai.
-     const locked=lockedPlayerCount(gs)??playerCount;
-     if(locked<(exp.minPlayers||1)||locked>maxP) throw Object.assign(new Error(`Is game me ${locked} players set hain — ye station/experience ${exp.minPlayers||1}-${maxP} players ke liye hai`),{status:422,code:'PLAYER_COUNT_INVALID'});
+     // Players: game ke set players MAX; user ka count 1..max aur
+     // station capacity / experience range ke andar hona chahiye.
+     const gameMax=lockedPlayerCount(gs);
+     if(playerCount<1||(gameMax!=null&&playerCount>gameMax)) throw Object.assign(new Error(`Is game me 1-${gameMax} players ho sakte hain`),{status:422,code:'PLAYER_COUNT_INVALID'});
+     if(playerCount<(exp.minPlayers||1)||playerCount>maxP) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${maxP} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
    } else if(playerCount<(exp.minPlayers||1)||playerCount>maxP) throw Object.assign(new Error(`Players ${exp.minPlayers||1}-${maxP} ke beech hone chahiye`),{status:422,code:'PLAYER_COUNT_INVALID'});
  }
  return st;
