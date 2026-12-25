@@ -1,5 +1,5 @@
 import {Booking,BookingHold,GamingStation,Parlor,GamingExperience,Game} from '../models'; import {generateSlots,overlaps,isPastSlot,holdExpired} from '../utils/time'; import {dbSlugFor,publicSlugFor,validatePlayerCount,defFor,resolveExperienceStatus,gameConsoleKey} from '../config/experiences'; import {stationSupportsExperience} from './experience.service';
-import {istParts,istToUtc,suggestedStarts,validateInterval,fmtMin,OPEN_MIN,CLOSE_MIN} from './flexible.service';
+import {istParts,istToUtc,suggestedStarts,validateInterval,fmtMin,OPEN_MIN,CLOSE_MIN,closuresForDate,assertShopOpen} from './flexible.service';
 import {lockedPlayerCount} from '../utils/pricing';
 import {toMinutes} from '../utils/time';
 // In-memory lock serialises hold creation per station+date in a single process; with Mongo replica-set the same check runs inside a transaction (see createHold). Both together prevent double-booking.
@@ -36,11 +36,13 @@ export async function busyByStation(stationIds:string[],date:string):Promise<Map
  return out;
 }
 export async function slotsFor(parlorId:string,stationId:string,date:string){
- const [parlor,busyMap]:any[]=await Promise.all([Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),busyByStation([stationId],date)]);
+ const [parlor,busyMap]:any[]=await Promise.all([Parlor.findById(parlorId).select('openTime closeTime slotMinutes closures').lean(),busyByStation([stationId],date)]);
  if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
  const busy=busyMap.get(String(stationId))||[];
+ const closed=closuresForDate(parlor.closures,date,toMinutes(parlor.openTime||'10:00'),toMinutes(parlor.closeTime||'22:00'));
  return generateSlots(parlor.openTime,parlor.closeTime,parlor.slotMinutes)
-  .map(s=>{ const past=isPastSlot(date,s.start); return {...s,available:!past&&intervalFree(busy,s.startMin,s.endMin),past}; });
+  .map(s=>{ const past=isPastSlot(date,s.start); const isClosed=!intervalFree(closed,s.startMin,s.endMin);
+   return {...s,available:!past&&!isClosed&&intervalFree(busy,s.startMin,s.endMin),past,closed:isClosed}; });
 }
 // Availability rows for every station across several start times, computed
 // from one batched busy-interval fetch. Same row shape and same semantics
@@ -49,7 +51,7 @@ export async function slotsFor(parlorId:string,stationId:string,date:string){
 export async function stationsAvailability(opts:{parlorId:string;date:string;ranges:{start:string;startMin:number;endMin:number}[];exp?:any;players?:number;wantedGames?:string[]}){
  const {parlorId,date,ranges,exp}=opts; const players=opts.players||1; const wantedGames=opts.wantedGames||[];
  const [parlor,sts]:any[]=await Promise.all([
-  Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),
+  Parlor.findById(parlorId).select('openTime closeTime slotMinutes closures').lean(),
   GamingStation.find({parlorId,status:{$ne:'hidden'}}).populate('consoleTypeId').lean(),
  ]);
  if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
@@ -63,9 +65,11 @@ export async function stationsAvailability(opts:{parlorId:string;date:string;ran
      if(players>Math.min(exp.maxPlayers||4,s.capacity||4)) compatible=false;
      if(wantedGames.length&&(exp.compatibleGameIds||[]).length){ const okIds=new Set((exp.compatibleGameIds||[]).map(String)); if(wantedGames.some(id=>!okIds.has(id))) compatible=false; } }
    const busy=busyMap.get(String(s._id))||[];
-   const free=(!isToday||r.startMin>nowIst.minutes)&&intervalFree(busy,r.startMin,r.endMin);
+   const closed=closuresForDate(parlor.closures,date,toMinutes(parlor.openTime||'10:00'),toMinutes(parlor.closeTime||'22:00'));
+   const free=(!isToday||r.startMin>nowIst.minutes)&&intervalFree(busy,r.startMin,r.endMin)&&intervalFree(closed,r.startMin,r.endMin)
+     &&r.startMin>=toMinutes(parlor.openTime||'10:00')&&r.endMin<=toMinutes(parlor.closeTime||'22:00');
    const stStatus=s.maintenance||s.status==='maintenance'?'maintenance':s.status;
-   const sug=suggestedStarts(busy,r.endMin-r.startMin,isToday?nowIst.minutes:OPEN_MIN,toMinutes(parlor.openTime||'10:00'),toMinutes(parlor.closeTime||'23:00'));
+   const sug=suggestedStarts([...busy,...closed],r.endMin-r.startMin,isToday?nowIst.minutes:OPEN_MIN,toMinutes(parlor.openTime||'10:00'),toMinutes(parlor.closeTime||'22:00'));
    return {station:s,stationStatus:stStatus,available:compatible&&free&&stStatus==='active',compatible,
      busy:busy.map(b=>({...b,start:fmtMin(b.startMin),end:fmtMin(b.endMin)})),
      nextFreeAt:sug.earliestStartMin!=null?fmtMin(sug.earliestStartMin):null,earliestStartMin:sug.earliestStartMin};
@@ -120,9 +124,10 @@ export async function createHold(userId:string,stationId:string,date:string,sMin
  // Physical station slot is the lock unit (never the experience), so two
  // experiences can never double-book the same station at the same time.
  return withLock(`${stationId}:${date}`,async()=>{
-   const parlor:any=await Parlor.findOne().select('openTime closeTime').lean();
-   if(!opts.skipPastCheck) validateInterval(date,sMin,eMin-sMin,new Date(),toMinutes(parlor?.openTime||'10:00'),toMinutes(parlor?.closeTime||'23:00'));
-   else if(eMin>toMinutes(parlor?.closeTime||'23:00')) throw Object.assign(new Error('Session band hone ke time se pehle khatam hona chahiye — chhota duration chuno'),{status:422,code:'ENDS_AFTER_CLOSING'});
+   const parlor:any=await Parlor.findOne().select('openTime closeTime closures').lean();
+   if(!opts.skipPastCheck) validateInterval(date,sMin,eMin-sMin,new Date(),toMinutes(parlor?.openTime||'10:00'),toMinutes(parlor?.closeTime||'22:00'));
+   else if(eMin>toMinutes(parlor?.closeTime||'22:00')) throw Object.assign(new Error('Session band hone ke time se pehle khatam hona chahiye — chhota duration chuno'),{status:422,code:'ENDS_AFTER_CLOSING'});
+   assertShopOpen(parlor?.closures,date,sMin,eMin,toMinutes(parlor?.openTime||'10:00'),toMinutes(parlor?.closeTime||'22:00'));
    if(!(await isFree(stationId,date,sMin,eMin))) throw Object.assign(new Error('Slot already reserved'),{status:409,code:'SLOT_TAKEN'});
    const exp=await resolveExperience(opts.experienceSlug||opts.experienceId);
    const playerCount=validatePlayerCount(opts.quote?.playerCount??opts.playerCount??1);
@@ -149,21 +154,23 @@ export async function expireHolds(io?:any){ const r=await BookingHold.updateMany
 export async function flexibleAvailability(opts:{parlorId:string;date:string;durationMin:number;exp?:any;players?:number;wantedGames?:string[];stationId?:string}){
  const {parlorId,date,durationMin,exp}=opts; const players=opts.players||1; const wantedGames=opts.wantedGames||[];
  const [parlor,stsAll]:any[]=await Promise.all([
-  Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),
+  Parlor.findById(parlorId).select('openTime closeTime slotMinutes closures').lean(),
   GamingStation.find({parlorId,status:{$ne:'hidden'}}).populate('consoleTypeId').lean(),
  ]);
  if(!parlor) throw Object.assign(new Error('Parlor not found'),{status:404});
  const sts=opts.stationId?stsAll.filter((s:any)=>String(s._id)===String(opts.stationId)):stsAll;
  const busyMap=await busyByStation(sts.map((s:any)=>String(s._id)),date);
  const nowIst=istParts(); const isToday=date===nowIst.date;
- const openMin=toMinutes(parlor.openTime||'10:00'), closeMin=toMinutes(parlor.closeTime||'23:00');
+ const openMin=toMinutes(parlor.openTime||'10:00'), closeMin=toMinutes(parlor.closeTime||'22:00');
+ const closed=closuresForDate(parlor.closures,date,openMin,closeMin);
  const floor=isToday?Math.max(openMin,nowIst.minutes):openMin;
  const stations=sts.map((s:any)=>{
   let compatible=true;
   if(exp){ if(!stationSupportsExperience(exp.slug,s,exp)) compatible=false;
     if(players>Math.min(exp.maxPlayers||4,s.capacity||4)) compatible=false;
     if(wantedGames.length&&(exp.compatibleGameIds||[]).length){ const okIds=new Set((exp.compatibleGameIds||[]).map(String)); if(wantedGames.some(id=>!okIds.has(id))) compatible=false; } }
-  const busy=(busyMap.get(String(s._id))||[]).sort((a,b)=>a.startMin-b.startMin);
+  const busy=[...(busyMap.get(String(s._id))||[]),...closed.map(c=>({startMin:c.startMin,endMin:c.endMin,kind:'closed'}))]
+   .sort((a,b)=>a.startMin-b.startMin);
   const stStatus=s.maintenance||s.status==='maintenance'?'maintenance':s.status;
   const sug=suggestedStarts(busy,durationMin,floor,openMin,closeMin);
   const activeNow=busy.find(b=>isToday&&b.startMin<=nowIst.minutes&&nowIst.minutes<b.endMin);
@@ -181,6 +188,7 @@ export async function flexibleAvailability(opts:{parlorId:string;date:string;dur
  const eligible=stations.filter((x:any)=>x.compatible&&x.stationStatus==='active'&&x.earliestStartMin!=null)
    .sort((a:any,b:any)=>a.earliestStartMin-b.earliestStartMin);
  return {date,timezone:'Asia/Kolkata',serverNow:new Date().toISOString(),durationMinutes:durationMin,
-   openTime:parlor.openTime,closeTime:parlor.closeTime,stations,
+   openTime:parlor.openTime||'10:00',closeTime:parlor.closeTime||'22:00',
+   closures:closed.map(c=>({...c,start:fmtMin(c.startMin),end:fmtMin(c.endMin)})),stations,
    earliest:eligible.length?{stationId:String(eligible[0].station._id),startMin:eligible[0].earliestStartMin,start:eligible[0].earliestStart}:null};
 }

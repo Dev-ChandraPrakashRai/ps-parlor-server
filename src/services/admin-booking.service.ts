@@ -1,9 +1,10 @@
 import {Types} from 'mongoose';
-import {Booking,BookingHold,Payment} from '../models';
+import {Booking,BookingHold,Payment,Parlor} from '../models';
 import {withLock} from './availability.service';
 import {overlaps,toHHMM} from '../utils/time';
 import {notify} from './notification.service';
-import {istParts,istToUtc,fmtMin,CLOSE_MIN} from './flexible.service';
+import {istParts,istToUtc,fmtMin,CLOSE_MIN,assertShopOpen} from './flexible.service';
+import {toMinutes} from '../utils/time';
 import {GamingStation} from '../models';
 import {syncAttemptVerified} from './payment.service';
 import {resolveExtendMinutes} from '../utils/pricing';
@@ -192,8 +193,12 @@ export async function extendBooking(id:string,extra:any,actor='admin',idempotenc
     if(b.paymentStatus==='upi_pending')
       throw err(422,'PAYMENT_PENDING','Pehle payment verify karo, phir extend hoga',String(b._id));
     const oldEndMin=b.endMin, newEndMin=oldEndMin+extraMinutes;
-    if(newEndMin>CLOSE_MIN)
-      throw err(422,'ENDS_AFTER_CLOSING',`Extend nahi ho sakta — parlor ${fmtMin(CLOSE_MIN)} baje band hota hai`,String(b._id));
+    const parlor:any=await Parlor.findById(b.parlorId).select('openTime closeTime closures').lean();
+    const closeMin=toMinutes(parlor?.closeTime||'22:00');
+    if(newEndMin>closeMin)
+      throw err(422,'ENDS_AFTER_CLOSING',`Extend nahi ho sakta — dukaan ${fmtMin(closeMin)} baje band hoti hai`,String(b._id));
+    try{ assertShopOpen(parlor?.closures,b.date,oldEndMin,newEndMin,toMinutes(parlor?.openTime||'10:00'),closeMin); }
+    catch(e:any){ throw err(422,e.code||'SHOP_CLOSED',e.message,String(b._id)); }
 
     const others:any[]=await Booking.find({
       stationId:b.stationId,date:b.date,_id:{$ne:b._id},

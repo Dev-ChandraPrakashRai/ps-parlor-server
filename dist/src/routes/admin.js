@@ -873,6 +873,66 @@ exports.admin.put('/parlor', async (req, res, next) => {
         next(e);
     }
 });
+// ── Shop band (closures): aaj/date full band ya kuch ghante band ──────────
+// Default timing (10 AM-10 PM) wahi rehta hai; closure sirf us date/time par
+// booking rokta hai. Existing booking se takraaye to pehle warning (409 +
+// conflicts), admin confirm kare tabhi save hota hai — booking cancel nahi hoti.
+exports.admin.get('/parlor/closures', async (_req, res, next) => {
+    try {
+        const p = await models_1.Parlor.findOne().select('openTime closeTime closures').lean();
+        const today = istToday();
+        const list = (p?.closures || []).filter((c) => c.date >= today)
+            .sort((a, b) => a.date.localeCompare(b.date) || a.startMin - b.startMin)
+            .map((c) => ({ id: String(c._id), date: c.date, startMin: c.startMin, endMin: c.endMin,
+            start: (0, flexible_service_1.fmtMin)(c.startMin), end: (0, flexible_service_1.fmtMin)(c.endMin), fullDay: !!c.fullDay, reason: c.reason || '' }));
+        ok(res, { openTime: p?.openTime || '10:00', closeTime: p?.closeTime || '22:00', closures: list });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.post('/parlor/closures', async (req, res, next) => {
+    try {
+        const p = await models_1.Parlor.findOne();
+        if (!p)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        const openMin = (0, time_1.toMinutes)(p.openTime || '10:00'), closeMin = (0, time_1.toMinutes)(p.closeTime || '22:00');
+        const c = (0, flexible_service_1.validateClosureInput)(req.body || {}, openMin, closeMin);
+        const dup = (p.closures || []).some((x) => x.date === c.date && x.startMin === c.startMin && x.endMin === c.endMin);
+        if (dup)
+            return res.status(409).json({ error: 'CLOSURE_EXISTS', message: 'Ye band pehle se laga hai' });
+        const conflicts = await models_1.Booking.find({ date: c.date, status: { $in: ['confirmed', 'checked_in', 'pending'] },
+            startMin: { $lt: c.endMin }, endMin: { $gt: c.startMin } }).select('code start end status').sort({ startMin: 1 }).lean();
+        if (conflicts.length && !req.body?.confirm)
+            return res.status(409).json({ error: 'CLOSURE_CONFLICT',
+                message: `Is time par ${conflicts.length} booking pehle se hai — band karne par wo cancel nahi hogi, customer ko khud bataana hoga`,
+                conflicts: conflicts.map(b => ({ code: b.code, start: b.start, end: b.end, status: b.status })) });
+        p.closures = [...(p.closures || []), { ...c, createdAt: new Date() }];
+        await p.save();
+        const saved = p.closures[p.closures.length - 1];
+        ok(res, { id: String(saved._id), ...c, start: (0, flexible_service_1.fmtMin)(c.startMin), end: (0, flexible_service_1.fmtMin)(c.endMin),
+            conflicts: conflicts.map(b => ({ code: b.code, start: b.start, end: b.end })) });
+    }
+    catch (e) {
+        next(e);
+    }
+});
+exports.admin.delete('/parlor/closures/:id', async (req, res, next) => {
+    try {
+        const p = await models_1.Parlor.findOne();
+        if (!p)
+            return res.status(404).json({ error: 'NOT_FOUND' });
+        const before = (p.closures || []).length;
+        p.closures = (p.closures || []).filter((c) => String(c._id) !== String(req.params.id));
+        if (p.closures.length === before)
+            return res.status(404).json({ error: 'NOT_FOUND', message: 'Band wala time nahi mila' });
+        await p.save();
+        ok(res, { reopened: true });
+    }
+    catch (e) {
+        next(e);
+    }
+});
 // ── Admin Blueprint extensions: occupancy, availability, activity, reports,
 //    QR lookup, payment reject/refund, quote, system health ─────────────────
 // NOTE (reconciled with actual code): bookings store date + start/end strings
@@ -906,6 +966,10 @@ exports.admin.get('/occupancy', async (req, res, next) => {
         const now = istNow();
         const nowMin = now.getHours() * 60 + now.getMinutes();
         const isToday = date === istToday();
+        const parlor = await models_1.Parlor.findOne().select('openTime closeTime closures').lean();
+        const closeMin = (0, time_1.toMinutes)(parlor?.closeTime || '22:00');
+        const closedNow = isToday && (0, flexible_service_1.closuresForDate)(parlor?.closures, date, (0, time_1.toMinutes)(parlor?.openTime || '10:00'), closeMin)
+            .some(c => c.startMin <= nowMin && nowMin < c.endMin);
         const stations = await models_1.GamingStation.find().populate('consoleTypeId').sort({ name: 1 }).lean();
         const bookings = await popBooking(models_1.Booking.find({ date, status: { $in: ['confirmed', 'checked_in', 'pending'] } }).sort({ startMin: 1 })).lean();
         const out = stations.map((s) => {
@@ -925,13 +989,13 @@ exports.admin.get('/occupancy', async (req, res, next) => {
             else if (next && isToday && next.startMin - nowMin <= 15)
                 state = 'arriving_soon';
             const busyEnd = (active || current)?.endMin;
-            const freeForMinutes = isToday && !active && !current ? Math.max(0, Math.floor((next ? next.startMin : 23 * 60) - nowMin)) : 0;
+            const freeForMinutes = isToday && !active && !current && !closedNow ? Math.max(0, Math.floor((next ? next.startMin : closeMin) - nowMin)) : 0;
             return { station: s, state, activeBooking: active || null, currentBooking: current || null, nextBooking: next || null, acceptingBookings: s.status === 'active' && !s.maintenance,
                 freeAt: busyEnd != null ? (0, flexible_service_1.fmtMin)(busyEnd) : null, freeForMinutes,
                 canStartNow: freeForMinutes >= 60, nextReservationAt: next ? (0, flexible_service_1.fmtMin)(next.startMin) : null,
                 serverNowMin: nowMin };
         });
-        ok(res, { date, serverNow: new Date().toISOString(), stations: out });
+        ok(res, { date, serverNow: new Date().toISOString(), openTime: parlor?.openTime || '10:00', closeTime: parlor?.closeTime || '22:00', shopClosedNow: closedNow, stations: out });
     }
     catch (e) {
         next(e);
@@ -941,7 +1005,8 @@ exports.admin.get('/availability', async (req, res, next) => {
     try {
         const date = String(req.query.date || istToday());
         const parlor = await models_1.Parlor.findOne();
-        const open = (0, time_1.toMinutes)(parlor?.openTime || '10:00'), close = (0, time_1.toMinutes)(parlor?.closeTime || '23:00');
+        const open = (0, time_1.toMinutes)(parlor?.openTime || '10:00'), close = (0, time_1.toMinutes)(parlor?.closeTime || '22:00');
+        const closed = (0, flexible_service_1.closuresForDate)(parlor?.closures, date, open, close);
         const stations = await models_1.GamingStation.find().populate('consoleTypeId').sort({ name: 1 });
         const bookings = await models_1.Booking.find({ date, status: { $in: ['confirmed', 'checked_in', 'pending'] } });
         const now = istNow();
@@ -959,6 +1024,8 @@ exports.admin.get('/availability', async (req, res, next) => {
                     state = 'inactive';
                 else if (isToday && m + 60 <= nowMin)
                     state = 'past';
+                else if (closed.some(c => m < c.endMin && c.startMin < m + 60))
+                    state = 'closed';
                 else if (bookedMinutes >= 60)
                     state = 'reserved';
                 else if (bookedMinutes > 0)
@@ -980,10 +1047,11 @@ exports.admin.get('/availability', async (req, res, next) => {
 exports.admin.get('/stations/timeline', async (req, res, next) => {
     try {
         const date = String(req.query.date || istToday());
+        const parlor = await models_1.Parlor.findOne().select('openTime closeTime closures').lean();
         const stations = await models_1.GamingStation.find().populate('consoleTypeId').sort({ name: 1 });
         const busyMap = await (0, availability_service_1.busyByStation)(stations.map((x) => String(x._id)), date);
         const bookings = await popBooking(models_1.Booking.find({ date, status: { $in: ['confirmed', 'checked_in', 'pending'] } }).sort({ startMin: 1 }));
-        ok(res, { date, timezone: 'Asia/Kolkata', serverNow: new Date().toISOString(), openTime: '10:00', closeTime: '23:00',
+        ok(res, { date, timezone: 'Asia/Kolkata', serverNow: new Date().toISOString(), openTime: parlor?.openTime || '10:00', closeTime: parlor?.closeTime || '22:00', closures: (0, flexible_service_1.closuresForDate)(parlor?.closures, date, (0, time_1.toMinutes)(parlor?.openTime || '10:00'), (0, time_1.toMinutes)(parlor?.closeTime || '22:00')).map(c => ({ ...c, start: (0, flexible_service_1.fmtMin)(c.startMin), end: (0, flexible_service_1.fmtMin)(c.endMin) })),
             stations: stations.map((st) => ({ station: st,
                 intervals: (busyMap.get(String(st._id)) || []).map(b => ({ ...b, start: (0, flexible_service_1.fmtMin)(b.startMin), end: (0, flexible_service_1.fmtMin)(b.endMin) })),
                 bookings: bookings.filter((b) => String(b.stationId?._id || b.stationId) === String(st._id)) })) });

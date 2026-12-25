@@ -8,6 +8,10 @@ exports.freeGaps = freeGaps;
 exports.suggestedStarts = suggestedStarts;
 exports.fitsAt = fitsAt;
 exports.validateInterval = validateInterval;
+exports.closuresForDate = closuresForDate;
+exports.closureConflict = closureConflict;
+exports.assertShopOpen = assertShopOpen;
+exports.validateClosureInput = validateClosureInput;
 // Flexible Booking V2 — one interval engine for walk-in Start Now and
 // online whole-minute starts. Times inside a business day are minutes
 // since midnight IST (float for exact walk-in seconds, e.g. 16:37:24 =
@@ -15,7 +19,7 @@ exports.validateInterval = validateInterval;
 // Overlap is half-open [start,end): 16:37-17:37 and 17:37-18:37 coexist,
 // 17:36 conflicts. Never round an occupied end down.
 const time_1 = require("../utils/time");
-exports.OPEN_MIN = 10 * 60, exports.CLOSE_MIN = 23 * 60;
+exports.OPEN_MIN = 10 * 60, exports.CLOSE_MIN = 22 * 60; // dukaan default 10 AM-10 PM
 exports.DURATIONS_MIN = [30, 60, 90, 120, 150, 180]; // 30-min increments
 function istParts(now = new Date()) {
     const p = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).formatToParts(now);
@@ -98,4 +102,31 @@ function validateInterval(date, startMin, durationMin, now = new Date(), openMin
         throw err(422, 'ENDS_AFTER_CLOSING', `Session ${(0, exports.fmtMin)(closeMin)} (band hone) se pehle khatam hona chahiye — chhota duration chuno`);
     if (date === today && startMin <= istParts(now).minutes)
         throw err(422, 'START_IN_PAST', 'Ye time nikal gaya — aage ka time chuno');
+}
+function closuresForDate(closures, date, openMin = exports.OPEN_MIN, closeMin = exports.CLOSE_MIN) {
+    return (closures || []).filter((c) => c && c.date === date)
+        .map((c) => ({ date, startMin: c.fullDay ? openMin : Math.max(openMin, +c.startMin || openMin),
+        endMin: c.fullDay ? closeMin : Math.min(closeMin, +c.endMin || closeMin), fullDay: !!c.fullDay, reason: c.reason || '' }))
+        .filter(c => c.endMin > c.startMin).sort((a, b) => a.startMin - b.startMin);
+}
+function closureConflict(closures, date, sMin, eMin, openMin = exports.OPEN_MIN, closeMin = exports.CLOSE_MIN) {
+    return closuresForDate(closures, date, openMin, closeMin).find(c => sMin < c.endMin && c.startMin < eMin) || null;
+}
+function assertShopOpen(closures, date, sMin, eMin, openMin = exports.OPEN_MIN, closeMin = exports.CLOSE_MIN) {
+    const c = closureConflict(closures, date, sMin, eMin, openMin, closeMin);
+    if (c)
+        throw Object.assign(new Error(c.fullDay ? 'Us date dukaan band hai — dusri date chuno' : `Us time dukaan band hai (${(0, exports.fmtMin)(c.startMin)}–${(0, exports.fmtMin)(c.endMin)}) — dusra time chuno`), { status: 422, code: 'SHOP_CLOSED' });
+}
+function validateClosureInput(body, openMin = exports.OPEN_MIN, closeMin = exports.CLOSE_MIN) {
+    const err = (m) => Object.assign(new Error(m), { status: 400, code: 'INVALID_CLOSURE' });
+    const date = String(body?.date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date))
+        throw err('Date sahi chuno');
+    if (date < (0, exports.istToday)())
+        throw err('Purani date band nahi ho sakti');
+    const fullDay = !!body?.fullDay;
+    const startMin = fullDay ? openMin : +body?.startMin, endMin = fullDay ? closeMin : +body?.endMin;
+    if (!Number.isFinite(startMin) || !Number.isFinite(endMin) || startMin < openMin || endMin > closeMin || endMin <= startMin)
+        throw err(`Band ka time ${(0, exports.fmtMin)(openMin)}–${(0, exports.fmtMin)(closeMin)} ke andar rakho`);
+    return { date, startMin, endMin, fullDay, reason: String(body?.reason || '').slice(0, 120) };
 }

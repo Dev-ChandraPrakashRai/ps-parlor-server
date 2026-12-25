@@ -32,11 +32,13 @@ describe('flexible engine (pure)',()=>{
     expect(suggestedStarts(b,60,16*60+37).suggested.map(x=>x.start)).not.toContain('16:37');
     expect(fitsAt(b,16*60+37,60)).toBe(false);
   });
-  it('closing: 22:00-23:00 ok, 22:15+1h rejected',()=>{
+  it('closing 10 PM: 21:00-22:00 ok, 8 PM 3hr aur 21:15+1h rejected',()=>{
     const future=new Date(Date.now()+86400000);
     const d=future.toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'});
-    expect(()=>validateInterval(d,22*60,60)).not.toThrow();
-    expect(()=>validateInterval(d,22*60+15,60)).toThrowError(/band hone/);
+    expect(()=>validateInterval(d,21*60,60)).not.toThrow();
+    expect(()=>validateInterval(d,20*60,180)).toThrowError(/band hone/);
+    expect(()=>validateInterval(d,21*60+15,60)).toThrowError(/band hone/);
+    expect(()=>validateInterval(d,9*60+30,60)).toThrowError(/khulta/);
   });
   it('IST to UTC conversion',()=>{
     expect(istToUtc('2026-12-15',16*60+37).toISOString()).toBe('2026-12-15T11:07:00.000Z');
@@ -48,7 +50,7 @@ describe('flexible booking E2E (in-memory)',()=>{
   beforeAll(async()=>{
     mongod=await MongoMemoryServer.create();
     await mongoose.connect(mongod.getUri());
-    parlor=await Parlor.create({name:'NOVYX',address:'x',lat:1,lng:1,openTime:'10:00',closeTime:'23:00'});
+    parlor=await Parlor.create({name:'NOVYX',address:'x',lat:1,lng:1,openTime:'10:00',closeTime:'22:00'});
     const ct:any=await ConsoleType.create({name:'PS5',slug:'ps5',pricePerHour:120});
     station=await GamingStation.create({parlorId:parlor._id,consoleTypeId:ct._id,name:'PS5-01',capacity:4});
     station2=await GamingStation.create({parlorId:parlor._id,consoleTypeId:ct._id,name:'PS5-02',capacity:4});

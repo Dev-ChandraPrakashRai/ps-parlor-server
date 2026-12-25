@@ -45,9 +45,9 @@ const safe = (u) => ({ id: u._id, name: u.name, phone: u.phone, email: u.email, 
 const authOut = (res, u) => ok(res, { user: safe(u), access: (0, tokens_1.accessToken)(u._id, u.role), refresh: (0, tokens_1.refreshToken)(u._id) });
 exports.api.get('/config/public', async (_req, res, next) => { try {
     pub(res, 15);
-    const p = await models_1.Parlor.findOne().select('upiId name reviewUrl paymentConfig').lean();
+    const p = await models_1.Parlor.findOne().select('upiId name reviewUrl paymentConfig openTime closeTime').lean();
     const gw = await models_1.Parlor.findOne().select('+paymentConfig.gatewaySecretEnc');
-    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', reviewUrl: p?.reviewUrl || '', gateway: (0, gateway_service_1.publicGateway)(gw), whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true });
+    ok(res, { googleClientId: env_1.env.googleClientId || null, upiId: p?.upiId || null, parlorName: p?.name || 'NOVYX', reviewUrl: p?.reviewUrl || '', gateway: (0, gateway_service_1.publicGateway)(gw), whatsappConfigured: !!(env_1.env.whatsappToken && env_1.env.whatsappPhoneId), emailOtpConfigured: !!(env_1.env.smtpUser && env_1.env.smtpPass), counterWalkinOnly: true, openTime: p?.openTime || '10:00', closeTime: p?.closeTime || '22:00' });
 }
 catch (e) {
     next(e);

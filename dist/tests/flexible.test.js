@@ -36,11 +36,13 @@ const models_1 = require("../src/models");
         (0, vitest_1.expect)((0, flexible_service_1.suggestedStarts)(b, 60, 16 * 60 + 37).suggested.map(x => x.start)).not.toContain('16:37');
         (0, vitest_1.expect)((0, flexible_service_1.fitsAt)(b, 16 * 60 + 37, 60)).toBe(false);
     });
-    (0, vitest_1.it)('closing: 22:00-23:00 ok, 22:15+1h rejected', () => {
+    (0, vitest_1.it)('closing 10 PM: 21:00-22:00 ok, 8 PM 3hr aur 21:15+1h rejected', () => {
         const future = new Date(Date.now() + 86400000);
         const d = future.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
-        (0, vitest_1.expect)(() => (0, flexible_service_1.validateInterval)(d, 22 * 60, 60)).not.toThrow();
-        (0, vitest_1.expect)(() => (0, flexible_service_1.validateInterval)(d, 22 * 60 + 15, 60)).toThrowError(/band hone/);
+        (0, vitest_1.expect)(() => (0, flexible_service_1.validateInterval)(d, 21 * 60, 60)).not.toThrow();
+        (0, vitest_1.expect)(() => (0, flexible_service_1.validateInterval)(d, 20 * 60, 180)).toThrowError(/band hone/);
+        (0, vitest_1.expect)(() => (0, flexible_service_1.validateInterval)(d, 21 * 60 + 15, 60)).toThrowError(/band hone/);
+        (0, vitest_1.expect)(() => (0, flexible_service_1.validateInterval)(d, 9 * 60 + 30, 60)).toThrowError(/khulta/);
     });
     (0, vitest_1.it)('IST to UTC conversion', () => {
         (0, vitest_1.expect)((0, flexible_service_1.istToUtc)('2026-12-15', 16 * 60 + 37).toISOString()).toBe('2026-12-15T11:07:00.000Z');
@@ -51,7 +53,7 @@ const models_1 = require("../src/models");
     (0, vitest_1.beforeAll)(async () => {
         mongod = await mongodb_memory_server_1.MongoMemoryServer.create();
         await mongoose_1.default.connect(mongod.getUri());
-        parlor = await models_1.Parlor.create({ name: 'NOVYX', address: 'x', lat: 1, lng: 1, openTime: '10:00', closeTime: '23:00' });
+        parlor = await models_1.Parlor.create({ name: 'NOVYX', address: 'x', lat: 1, lng: 1, openTime: '10:00', closeTime: '22:00' });
         const ct = await models_1.ConsoleType.create({ name: 'PS5', slug: 'ps5', pricePerHour: 120 });
         station = await models_1.GamingStation.create({ parlorId: parlor._id, consoleTypeId: ct._id, name: 'PS5-01', capacity: 4 });
         station2 = await models_1.GamingStation.create({ parlorId: parlor._id, consoleTypeId: ct._id, name: 'PS5-02', capacity: 4 });

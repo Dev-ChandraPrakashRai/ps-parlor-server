@@ -56,12 +56,17 @@ async function busyByStation(stationIds, date) {
     return out;
 }
 async function slotsFor(parlorId, stationId, date) {
-    const [parlor, busyMap] = await Promise.all([models_1.Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(), busyByStation([stationId], date)]);
+    const [parlor, busyMap] = await Promise.all([models_1.Parlor.findById(parlorId).select('openTime closeTime slotMinutes closures').lean(), busyByStation([stationId], date)]);
     if (!parlor)
         throw Object.assign(new Error('Parlor not found'), { status: 404 });
     const busy = busyMap.get(String(stationId)) || [];
+    const closed = (0, flexible_service_1.closuresForDate)(parlor.closures, date, (0, time_2.toMinutes)(parlor.openTime || '10:00'), (0, time_2.toMinutes)(parlor.closeTime || '22:00'));
     return (0, time_1.generateSlots)(parlor.openTime, parlor.closeTime, parlor.slotMinutes)
-        .map(s => { const past = (0, time_1.isPastSlot)(date, s.start); return { ...s, available: !past && intervalFree(busy, s.startMin, s.endMin), past }; });
+        .map(s => {
+        const past = (0, time_1.isPastSlot)(date, s.start);
+        const isClosed = !intervalFree(closed, s.startMin, s.endMin);
+        return { ...s, available: !past && !isClosed && intervalFree(busy, s.startMin, s.endMin), past, closed: isClosed };
+    });
 }
 // Availability rows for every station across several start times, computed
 // from one batched busy-interval fetch. Same row shape and same semantics
@@ -72,7 +77,7 @@ async function stationsAvailability(opts) {
     const players = opts.players || 1;
     const wantedGames = opts.wantedGames || [];
     const [parlor, sts] = await Promise.all([
-        models_1.Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),
+        models_1.Parlor.findById(parlorId).select('openTime closeTime slotMinutes closures').lean(),
         models_1.GamingStation.find({ parlorId, status: { $ne: 'hidden' } }).populate('consoleTypeId').lean(),
     ]);
     if (!parlor)
@@ -96,9 +101,11 @@ async function stationsAvailability(opts) {
                 }
             }
             const busy = busyMap.get(String(s._id)) || [];
-            const free = (!isToday || r.startMin > nowIst.minutes) && intervalFree(busy, r.startMin, r.endMin);
+            const closed = (0, flexible_service_1.closuresForDate)(parlor.closures, date, (0, time_2.toMinutes)(parlor.openTime || '10:00'), (0, time_2.toMinutes)(parlor.closeTime || '22:00'));
+            const free = (!isToday || r.startMin > nowIst.minutes) && intervalFree(busy, r.startMin, r.endMin) && intervalFree(closed, r.startMin, r.endMin)
+                && r.startMin >= (0, time_2.toMinutes)(parlor.openTime || '10:00') && r.endMin <= (0, time_2.toMinutes)(parlor.closeTime || '22:00');
             const stStatus = s.maintenance || s.status === 'maintenance' ? 'maintenance' : s.status;
-            const sug = (0, flexible_service_1.suggestedStarts)(busy, r.endMin - r.startMin, isToday ? nowIst.minutes : flexible_service_1.OPEN_MIN, (0, time_2.toMinutes)(parlor.openTime || '10:00'), (0, time_2.toMinutes)(parlor.closeTime || '23:00'));
+            const sug = (0, flexible_service_1.suggestedStarts)([...busy, ...closed], r.endMin - r.startMin, isToday ? nowIst.minutes : flexible_service_1.OPEN_MIN, (0, time_2.toMinutes)(parlor.openTime || '10:00'), (0, time_2.toMinutes)(parlor.closeTime || '22:00'));
             return { station: s, stationStatus: stStatus, available: compatible && free && stStatus === 'active', compatible,
                 busy: busy.map(b => ({ ...b, start: (0, flexible_service_1.fmtMin)(b.startMin), end: (0, flexible_service_1.fmtMin)(b.endMin) })),
                 nextFreeAt: sug.earliestStartMin != null ? (0, flexible_service_1.fmtMin)(sug.earliestStartMin) : null, earliestStartMin: sug.earliestStartMin };
@@ -166,11 +173,12 @@ async function createHold(userId, stationId, date, sMin, eMin, holdMinutes, opts
     // Physical station slot is the lock unit (never the experience), so two
     // experiences can never double-book the same station at the same time.
     return withLock(`${stationId}:${date}`, async () => {
-        const parlor = await models_1.Parlor.findOne().select('openTime closeTime').lean();
+        const parlor = await models_1.Parlor.findOne().select('openTime closeTime closures').lean();
         if (!opts.skipPastCheck)
-            (0, flexible_service_1.validateInterval)(date, sMin, eMin - sMin, new Date(), (0, time_2.toMinutes)(parlor?.openTime || '10:00'), (0, time_2.toMinutes)(parlor?.closeTime || '23:00'));
-        else if (eMin > (0, time_2.toMinutes)(parlor?.closeTime || '23:00'))
+            (0, flexible_service_1.validateInterval)(date, sMin, eMin - sMin, new Date(), (0, time_2.toMinutes)(parlor?.openTime || '10:00'), (0, time_2.toMinutes)(parlor?.closeTime || '22:00'));
+        else if (eMin > (0, time_2.toMinutes)(parlor?.closeTime || '22:00'))
             throw Object.assign(new Error('Session band hone ke time se pehle khatam hona chahiye — chhota duration chuno'), { status: 422, code: 'ENDS_AFTER_CLOSING' });
+        (0, flexible_service_1.assertShopOpen)(parlor?.closures, date, sMin, eMin, (0, time_2.toMinutes)(parlor?.openTime || '10:00'), (0, time_2.toMinutes)(parlor?.closeTime || '22:00'));
         if (!(await isFree(stationId, date, sMin, eMin)))
             throw Object.assign(new Error('Slot already reserved'), { status: 409, code: 'SLOT_TAKEN' });
         const exp = await resolveExperience(opts.experienceSlug || opts.experienceId);
@@ -200,7 +208,7 @@ async function flexibleAvailability(opts) {
     const players = opts.players || 1;
     const wantedGames = opts.wantedGames || [];
     const [parlor, stsAll] = await Promise.all([
-        models_1.Parlor.findById(parlorId).select('openTime closeTime slotMinutes').lean(),
+        models_1.Parlor.findById(parlorId).select('openTime closeTime slotMinutes closures').lean(),
         models_1.GamingStation.find({ parlorId, status: { $ne: 'hidden' } }).populate('consoleTypeId').lean(),
     ]);
     if (!parlor)
@@ -209,7 +217,8 @@ async function flexibleAvailability(opts) {
     const busyMap = await busyByStation(sts.map((s) => String(s._id)), date);
     const nowIst = (0, flexible_service_1.istParts)();
     const isToday = date === nowIst.date;
-    const openMin = (0, time_2.toMinutes)(parlor.openTime || '10:00'), closeMin = (0, time_2.toMinutes)(parlor.closeTime || '23:00');
+    const openMin = (0, time_2.toMinutes)(parlor.openTime || '10:00'), closeMin = (0, time_2.toMinutes)(parlor.closeTime || '22:00');
+    const closed = (0, flexible_service_1.closuresForDate)(parlor.closures, date, openMin, closeMin);
     const floor = isToday ? Math.max(openMin, nowIst.minutes) : openMin;
     const stations = sts.map((s) => {
         let compatible = true;
@@ -224,7 +233,8 @@ async function flexibleAvailability(opts) {
                     compatible = false;
             }
         }
-        const busy = (busyMap.get(String(s._id)) || []).sort((a, b) => a.startMin - b.startMin);
+        const busy = [...(busyMap.get(String(s._id)) || []), ...closed.map(c => ({ startMin: c.startMin, endMin: c.endMin, kind: 'closed' }))]
+            .sort((a, b) => a.startMin - b.startMin);
         const stStatus = s.maintenance || s.status === 'maintenance' ? 'maintenance' : s.status;
         const sug = (0, flexible_service_1.suggestedStarts)(busy, durationMin, floor, openMin, closeMin);
         const activeNow = busy.find(b => isToday && b.startMin <= nowIst.minutes && nowIst.minutes < b.endMin);
@@ -242,6 +252,7 @@ async function flexibleAvailability(opts) {
     const eligible = stations.filter((x) => x.compatible && x.stationStatus === 'active' && x.earliestStartMin != null)
         .sort((a, b) => a.earliestStartMin - b.earliestStartMin);
     return { date, timezone: 'Asia/Kolkata', serverNow: new Date().toISOString(), durationMinutes: durationMin,
-        openTime: parlor.openTime, closeTime: parlor.closeTime, stations,
+        openTime: parlor.openTime || '10:00', closeTime: parlor.closeTime || '22:00',
+        closures: closed.map(c => ({ ...c, start: (0, flexible_service_1.fmtMin)(c.startMin), end: (0, flexible_service_1.fmtMin)(c.endMin) })), stations,
         earliest: eligible.length ? { stationId: String(eligible[0].station._id), startMin: eligible[0].earliestStartMin, start: eligible[0].earliestStart } : null };
 }
